@@ -25,7 +25,6 @@ except ImportError:
     def get_smart_step_into_variant_from_frame_offset(*args, **kwargs):
         return None
 
-
 # IFDEF CYTHON
 # cython_inline_constant: CMD_THREAD_SUSPEND = 105
 # cython_inline_constant: CMD_STEP_INTO = 107
@@ -125,7 +124,6 @@ class _TryExceptContainerObj(object):
     """
 
     try_except_infos = None
-
 
 # ENDIF
 
@@ -769,6 +767,10 @@ class PyDBFrame:
 
                 # if thread has a suspend flag, we suspend with a busy wait
                 if info.pydev_state == STATE_SUSPEND:
+                    # This may also be reached by an unrelated pause, hence the inner check.
+                    # Scoped to this suspension only: cleared in PyDB._do_wait_suspend.
+                    if stop or stop_on_plugin_breakpoint:
+                        info.hit_breakpoint_ids = [breakpoint.breakpoint_id]
                     self.do_wait_suspend(thread, frame, event, arg)
                     return self.trace_dispatch
                 else:

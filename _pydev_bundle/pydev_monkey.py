@@ -1,7 +1,12 @@
 # License: EPL
+from __future__ import annotations
+
+from _thread import _local
 import os
 import re
+import shutil
 import sys
+from typing import Generator
 from _pydev_bundle._pydev_saved_modules import threading
 from _pydevd_bundle.pydevd_constants import (
     get_global_debugger,
@@ -15,6 +20,7 @@ from _pydevd_bundle.pydevd_constants import (
     IS_PY313_OR_GREATER,
 )
 from _pydev_bundle import pydev_log
+from collections.abc import Mapping
 from contextlib import contextmanager
 from _pydevd_bundle import pydevd_constants, pydevd_defaults
 from _pydevd_bundle.pydevd_defaults import PydevdCustomization
@@ -25,13 +31,13 @@ from pathlib import Path
 # Things that are dependent on having the pydevd debugger
 # ===============================================================================
 
-pydev_src_dir = os.path.dirname(os.path.dirname(__file__))
+pydev_src_dir: str = os.path.dirname(os.path.dirname(__file__))
 
-_arg_patch = threading.local()
+_arg_patch: _local = threading.local()
 
 
 @contextmanager
-def skip_subprocess_arg_patch():
+def skip_subprocess_arg_patch() -> Generator[None, Any, None]:
     _arg_patch.apply_arg_patching = False
     try:
         yield
@@ -39,7 +45,7 @@ def skip_subprocess_arg_patch():
         _arg_patch.apply_arg_patching = True
 
 
-def _get_apply_arg_patching():
+def _get_apply_arg_patching() -> os.Any | bool:
     return getattr(_arg_patch, "apply_arg_patching", True)
 
 
@@ -58,7 +64,7 @@ def _get_setup_updated_with_protocol_and_ppid(setup, is_exec=False):
         # If it's an exec, keep it what it was.
         setup[pydevd_constants.ARGUMENT_PPID] = os.getpid()
 
-    protocol = pydevd_constants.get_protocol()
+    protocol: str = pydevd_constants.get_protocol()
     if protocol == pydevd_constants.HTTP_JSON_PROTOCOL:
         setup[pydevd_constants.ARGUMENT_HTTP_JSON_PROTOCOL] = True
 
@@ -74,11 +80,11 @@ def _get_setup_updated_with_protocol_and_ppid(setup, is_exec=False):
     else:
         pydev_log.debug("Unexpected protocol: %s", protocol)
 
-    mode = pydevd_defaults.PydevdCustomization.DEBUG_MODE
+    mode: str = pydevd_defaults.PydevdCustomization.DEBUG_MODE
     if mode:
         setup["debug-mode"] = mode
 
-    preimport = pydevd_defaults.PydevdCustomization.PREIMPORT
+    preimport: str = pydevd_defaults.PydevdCustomization.PREIMPORT
     if preimport:
         setup["preimport"] = preimport
 
@@ -92,12 +98,12 @@ def _get_setup_updated_with_protocol_and_ppid(setup, is_exec=False):
 
 
 class _LastFutureImportFinder(ast.NodeVisitor):
-    def __init__(self):
+    def __init__(self) -> None:
         self.last_future_import_found = None
 
-    def visit_ImportFrom(self, node):
+    def visit_ImportFrom(self, node) -> None:
         if node.module == "__future__":
-            self.last_future_import_found = node
+            self.last_future_import_found: ast.ImportFrom = node
 
 
 def _get_offset_from_line_col(code, line, col):
@@ -133,7 +139,7 @@ def _separate_future_imports(code):
         if visitor.last_future_import_found is None:
             return "", code
 
-        node = visitor.last_future_import_found
+        node: ast.ImportFrom = visitor.last_future_import_found
         offset = -1
         if hasattr(node, "end_lineno") and hasattr(node, "end_col_offset"):
             # Python 3.8 onwards has these (so, use when possible).
@@ -144,9 +150,9 @@ def _separate_future_imports(code):
             # end line/col not available, let's just find the offset and then search
             # for the alias from there.
             line, col = node.lineno, node.col_offset
-            offset = _get_offset_from_line_col(code, line - 1, col)  # ast lines are 1-based, make it 0-based.
+            offset: int = _get_offset_from_line_col(code, line - 1, col)  # ast lines are 1-based, make it 0-based.
             if offset >= 0 and node.names:
-                from_future_import_name = node.names[-1].name
+                from_future_import_name: str = node.names[-1].name
                 i = code.find(from_future_import_name, offset)
                 if i < 0:
                     offset = -1
@@ -183,19 +189,25 @@ def _separate_future_imports(code):
         return "", code
 
 
-def _get_python_c_args(host, port, code, args, setup):
+def _get_python_c_args(host, port, code, args, setup) -> bytes | str:
     setup = _get_setup_updated_with_protocol_and_ppid(setup)
 
     # i.e.: We want to make the repr sorted so that it works in tests.
     setup_repr = setup if setup is None else (sorted_dict_repr(setup))
 
-    future_imports = ""
+    # Normalize code to str for processing if it's bytes (can happen on Linux/WSL
+    # with loky/joblib subprocesses). We'll convert back to the original type at the end.
+    code_is_bytes: bool = isinstance(code, bytes)
+    if code_is_bytes:
+        code: str = code.decode("utf-8")
+
+    future_imports: str = ""
     if "__future__" in code:
         # If the code has a __future__ import, we need to be able to strip the __future__
         # imports from the code and add them to the start of our code snippet.
         future_imports, code = _separate_future_imports(code)
 
-    return (
+    result: str = (
         "%simport sys; sys.path.insert(0, r'%s'); import pydevd; pydevd.config(%r, %r); "
         "pydevd.settrace(host=%r, port=%s, suspend=False, trace_only_current_thread=False, patch_multiprocessing=True, access_token=%r, client_access_token=%r, __setup_holder__=%s); "
         "%s"
@@ -212,6 +224,12 @@ def _get_python_c_args(host, port, code, args, setup):
         code,
     )
 
+    # Convert back to the original type if it was bytes
+    if code_is_bytes:
+        result: bytes = result.encode("utf-8")
+
+    return result
+
 
 def _get_host_port():
     import pydevd
@@ -220,14 +238,14 @@ def _get_host_port():
     return host, port
 
 
-def _is_managed_arg(arg):
+def _is_managed_arg(arg) -> bool:
     pydevd_py = _get_str_type_compatible(arg, "pydevd.py")
     if arg.endswith(pydevd_py):
         return True
     return False
 
 
-def _on_forked_process(setup_tracing=True):
+def _on_forked_process(setup_tracing=True) -> None:
     pydevd_constants.after_fork()
     pydev_log.initialize_debug_stream(reinitialize=True)
 
@@ -240,7 +258,7 @@ def _on_forked_process(setup_tracing=True):
     pydevd.settrace_forked(setup_tracing=setup_tracing)
 
 
-def _on_set_trace_for_new_thread(global_debugger):
+def _on_set_trace_for_new_thread(global_debugger) -> None:
     if global_debugger is not None:
         if not PYDEVD_USE_SYS_MONITORING:
             global_debugger.enable_tracing()
@@ -274,7 +292,7 @@ def _get_str_type_compatible(s, args):
 # ===============================================================================
 # Things related to monkey-patching
 # ===============================================================================
-def is_python(path):
+def is_python(path) -> bool:
     single_quote, double_quote = _get_str_type_compatible(path, ["'", '"'])
 
     if path.endswith(single_quote) or path.endswith(double_quote):
@@ -285,6 +303,543 @@ def is_python(path):
             return True
 
     return False
+
+
+def _which(command, path=None, cwd=None):
+    """
+    shutil.which variant where relative PATH entries are resolved
+    against cwd (the child process working directory) when it is given,
+    so the result does not depend on this process's working directory.
+    """
+    if cwd is None:
+        return shutil.which(command, path=path)
+
+    if path is None:
+        path = os.environ.get("PATH", os.defpath)
+    for entry in path.split(os.pathsep):
+        if not os.path.isabs(entry):
+            entry = os.path.join(os.fsdecode(cwd), entry)
+        candidate = os.path.join(entry, command)
+        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return os.path.abspath(candidate)
+    return None
+
+
+def _binfmt_misc_has_handlers():
+    try:
+        entries = os.listdir("/proc/sys/fs/binfmt_misc")
+    except Exception:
+        return False
+    return any(entry not in ("register", "status") for entry in entries)
+
+
+def _shebang_program_is_launchable(path):
+    """
+    Whether the file at path is in a format the kernel can execute
+    at all: a script (a #! line, whose own launch the caller checks
+    separately) or a native binary (an ELF or Mach-O magic). A plain
+    file in neither format fails with ENOEXEC, unless a binfmt_misc
+    handler is registered that could run it (i.e.: Wine for a PE
+    binary), which cannot be ruled out from the magic alone. A file
+    that cannot be read here (i.e.: an execute-only binary) is
+    treated as launchable, since its format cannot be determined.
+    """
+    try:
+        with open(path, "rb") as stream:
+            magic = stream.read(4)
+    except Exception:
+        return True
+    if magic.startswith(
+        (b"#!", b"\x7fELF", b"\xfe\xed\xfa", b"\xce\xfa\xed", b"\xcf\xfa\xed", b"\xca\xfe\xba\xbe", b"\xca\xfe\xba\xbf")
+    ):
+        return True
+    return _binfmt_misc_has_handlers()
+
+
+def _parse_shebang(path, cwd=None, env=None) -> tuple[str, list[str], str, bool, str] | None:
+    """
+    :return:
+        A tuple (interpreter, interpreter_args, resolved_path, via_env,
+        program) if the file at path starts with a shebang pointing at a
+        python interpreter, None otherwise. resolved_path is the path
+        actually read (the script resolved through PATH when path is a
+        bare name). Relative paths are resolved against cwd when it is
+        given (the child process working directory for subprocess
+        launches). program is the program named by the shebang itself
+        (the interpreter for a direct shebang, the env program for an
+        env shebang).
+    """
+    target = path
+    if os.path.dirname(os.fsdecode(path)):
+        if cwd is not None and not os.path.isabs(os.fsdecode(path)):
+            # Make it absolute: a path relative to the child's working
+            # directory would be resolved again (wrongly) once the
+            # child has changed into that directory.
+            target = os.path.abspath(os.path.join(os.fsdecode(cwd), os.fsdecode(path)))
+        if not os.path.isfile(target):
+            return None
+    elif cwd is not None:
+        # Resolve the bare name through PATH as the child process
+        # would (see _which).
+        target = _which(os.fsdecode(path), path=_get_env_path(env), cwd=cwd)
+        if target is None:
+            return None
+    else:
+        target = _which(os.fsdecode(path), path=_get_env_path(env))
+        if target is None:
+            return None
+
+    if not os.access(target, os.X_OK):
+        return None
+
+    try:
+        with open(target, "rb") as stream:
+            first_line = stream.readline(1024)
+    except Exception:
+        return None
+
+    if len(first_line.rstrip(b"\n")) >= _SHEBANG_WINDOW:
+        # The kernel reads the shebang from a fixed-size buffer
+        # (512 bytes on macOS, 256 elsewhere): a longer first line
+        # cannot be launched as a script at all.
+        return None
+
+    if b"\r" in first_line:
+        # A carriage return is part of the interpreter name the kernel
+        # passes on (i.e.: CRLF scripts fail to launch natively): do
+        # not normalize it away.
+        return None
+
+    if not first_line.startswith(b"#!"):
+        return None
+
+    line = first_line[2:].split(b"\n", 1)[0].split(b"\x00", 1)[0].strip(b" \t")
+    if not line:
+        return None
+
+    blank = len(line)
+    for sep in (b" ", b"\t"):
+        i = line.find(sep)
+        if i != -1:
+            blank = min(blank, i)
+    try:
+        interpreter = line[:blank].decode("utf-8")
+        rest = line[blank:].strip(b" \t").decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+    program = interpreter
+    via_env = False
+
+    program_path = interpreter
+    if cwd is not None and not os.path.isabs(program_path):
+        program_path = os.path.join(os.fsdecode(cwd), program_path)
+    if not (os.path.isfile(program_path) and os.access(program_path, os.X_OK)):
+        # The program named by the shebang cannot be launched at all
+        # (i.e.: #!/nonexistent/env python3): preserve the native
+        # launch failure instead of rewriting it into a working one.
+        return None
+    if not _shebang_program_is_launchable(program_path):
+        return None
+
+    if os.path.basename(interpreter) == "env":
+        via_env = True
+        # i.e.: #!/usr/bin/env python3 or #!/usr/bin/env -S python3 ...
+        # Other env options or assignments change the launch semantics,
+        # and env -S applies its own quoting and variable expansion
+        # rules, so only the plain forms without quotes or $ are
+        # handled.
+        if '"' in rest or "'" in rest or "\\" in rest or "$" in rest:
+            return None
+        split_args = rest.startswith("-S") and (len(rest) == 2 or rest[2] in " \t\x0b\x0c")
+        if split_args:
+            args = [token for token in re.split("[ \t\x0b\x0c]+", rest[2:]) if token]
+        else:
+            args = [token for token in rest.replace("\t", " ").split(" ") if token]
+            if any(any(ch.isspace() for ch in token) for token in args):
+                return None
+        if not args or args[0].startswith("-") or "=" in args[0]:
+            return None
+        interpreter = args[0]
+        args = args[1:]
+        if args and not split_args:
+            return None
+        if any(arg.startswith("#") for arg in args):
+            # env -S treats # as a comment start: leave such launches
+            # unchanged instead of passing the comment on as arguments.
+            return None
+    elif rest:
+        if rest.startswith("#"):
+            return None
+        # The kernel passes everything after the interpreter as a single
+        # argument (i.e.: #!/usr/bin/python3 -O).
+        args = [rest]
+    else:
+        args = []
+
+    if not is_python(interpreter):
+        return None
+
+    return interpreter, args, os.fsdecode(target), via_env, program
+
+
+def _get_env_path(env):
+    """
+    :return:
+        The PATH to use for lookups in the child process environment
+        (a mapping for execve/spawnve/posix_spawn, a list of "name=value"
+        entries for fork_exec), or None when the child inherits this
+        process's environment.
+    """
+    if env is None:
+        return None
+    if not isinstance(env, Mapping):
+        # os.get_exec_path expects a mapping: adapt fork_exec's list of
+        # "name=value" entries (keeping str/bytes as they are).
+        try:
+            adapted = {}
+            for entry in env:
+                if isinstance(entry, bytes):
+                    key, sep, value = entry.partition(b"=")
+                else:
+                    key, sep, value = entry.partition("=")
+                if sep:
+                    adapted[key] = value
+            env = adapted
+        except Exception:
+            return None
+    try:
+        return os.pathsep.join(os.get_exec_path(env))
+    except (TypeError, ValueError):
+        # A mapping holding both str and bytes PATH keys is rejected by
+        # os.get_exec_path: fall back to the str entry, as before.
+        try:
+            return os.fsdecode(env["PATH"])
+        except Exception:
+            return os.defpath
+
+
+_SAME_AS_ENV = object()
+
+
+def _get_shebang_executable(executable, original_args, new_args, env=None, cwd=None, file_env=_SAME_AS_ENV):
+    """
+    If patch_args rewrote the args because the executable is a script with
+    a python shebang, the process must be launched through the program
+    from the shebang instead of the script itself: return that program,
+    otherwise return None. For a direct shebang that program is the
+    interpreter itself. For an env shebang it is the env program: env
+    then looks the interpreter up in the child process's PATH and
+    working directory when it actually runs, so no interpreter
+    resolution is duplicated here.
+    """
+    if new_args == original_args:
+        return None
+
+    if file_env is _SAME_AS_ENV:
+        file_env = env
+
+    try:
+        shebang_info = _parse_shebang(executable, cwd=cwd, env=file_env)
+    except Exception:
+        return None
+    if shebang_info is None:
+        return None
+
+    interpreter, _interpreter_args, _script, via_env, program = shebang_info
+    launch_program = program if via_env else interpreter
+    if not os.path.dirname(launch_program):
+        # A bare program name in a shebang is resolved by the kernel
+        # relative to the working directory, not through PATH.
+        candidate = launch_program
+        if cwd is not None:
+            candidate = os.path.join(os.fsdecode(cwd), launch_program)
+        if not (os.path.isfile(candidate) and os.access(candidate, os.X_OK)):
+            return None
+        launch_program = os.path.abspath(candidate)
+
+    if isinstance(executable, (str, bytes)):
+        return _get_str_type_compatible(executable, launch_program)
+    return launch_program
+
+
+def _prepend_shebang_program(new_args, shebang_info):
+    """
+    For an env shebang, the patched args must run through the env
+    program so that it performs the interpreter lookup at exec time:
+    insert it ahead of the interpreter named by the shebang.
+    """
+    if not shebang_info[3]:
+        return new_args
+    program = _get_str_type_compatible(new_args[0], shebang_info[4])
+    return [program] + list(new_args)
+
+
+def _uses_path_search(original_name) -> bool:
+    # The "p" variants (execvp, execlpe, spawnvp, posix_spawnp, ...)
+    # search PATH for a bare executable name; the others treat it as a
+    # path relative to the current directory.
+    name = original_name[len("original_") :]
+    if name.endswith("e"):
+        name = name[:-1]
+    return name.endswith("p")
+
+
+def _resolve_launch_file(executable, cwd=None, search_path=True, env=None):
+    """
+    :return:
+        The file the selected executable refers to for this launch, or
+        None when there is no such file. A bare name is searched through
+        PATH only for the PATH-searching variants; otherwise it is a
+        path relative to the child's working directory.
+    """
+    path = os.fsdecode(executable)
+    if os.path.dirname(path):
+        if cwd is not None and not os.path.isabs(path):
+            # Make it absolute: the result is resolved further against
+            # the same cwd downstream, which must not apply it twice.
+            path = os.path.abspath(os.path.join(os.fsdecode(cwd), path))
+        return path if os.path.isfile(path) else None
+    if search_path:
+        return _which(path, path=_get_env_path(env), cwd=cwd)
+    candidate = path
+    if cwd is not None:
+        candidate = os.path.join(os.fsdecode(cwd), path)
+    return os.path.abspath(candidate) if os.path.isfile(candidate) else None
+
+
+_PATCH_UNSAFE = object()
+
+
+def _has_unsupported_python_shebang(path):
+    """
+    Whether the file at path has a shebang that _parse_shebang could
+    not handle but that still points at a python interpreter (i.e.:
+    an env form with quoted arguments or unsupported options): such
+    a launch is a python script launch that cannot be patched safely,
+    which is different from an executable that is not a python script
+    at all.
+    """
+    try:
+        with open(path, "rb") as stream:
+            first_line = stream.readline(1024)
+    except Exception:
+        return False
+    if not first_line.startswith(b"#!"):
+        return False
+    tokens = first_line[2:].split()
+    if not tokens:
+        return False
+    # env -S applies its own quoting rules: strip quote characters so
+    # a quoted interpreter name (i.e.: p"ython3") is still recognized.
+    tokens = [token.replace(b'"', b"").replace(b"'", b"").replace(b"\\", b"") for token in tokens]
+    if is_python(os.fsdecode(tokens[0])):
+        return True
+    if os.path.basename(os.fsdecode(tokens[0])) == "env":
+        return any(is_python(os.fsdecode(token)) for token in tokens[1:])
+    return False
+
+
+def _shebang_interpreter_is_script(shebang_info, cwd=None, env=None):
+    """
+    Whether launching through this shebang would run a script before
+    the interpreter: the interpreter itself is a script, or (for an
+    env shebang) the env program is one. Such a launch cannot be
+    patched faithfully: the kernel would run that script with the
+    debugger bootstrap arguments instead of the original ones.
+    """
+    def _is_script(path):
+        if not path or not os.path.isfile(path):
+            return False
+        try:
+            with open(path, "rb") as stream:
+                return stream.read(2) == b"#!"
+        except Exception:
+            return False
+
+    def _kernel_path(program):
+        # A shebang program with a directory part is used as given
+        # (relative to the working directory); a bare one is resolved
+        # by the kernel relative to the working directory too.
+        if os.path.dirname(program) and os.path.isabs(program):
+            return program
+        if cwd is not None:
+            return os.path.join(os.fsdecode(cwd), program)
+        return program
+
+    interpreter = shebang_info[0]
+    if os.path.dirname(interpreter):
+        path = interpreter
+        if cwd is not None and not os.path.isabs(path):
+            path = os.path.join(os.fsdecode(cwd), path)
+    elif shebang_info[3]:
+        # env searches PATH for the interpreter.
+        path = _which(interpreter, path=_get_env_path(env), cwd=cwd)
+    else:
+        path = _kernel_path(interpreter)
+    if _is_script(path):
+        return True
+    if shebang_info[3]:
+        return _is_script(_kernel_path(shebang_info[4]))
+    return False
+
+
+def _patch_args_for_selected_executable(
+    executable, args, is_exec=False, env=None, cwd=None, search_path=True, file_env=_SAME_AS_ENV
+):
+    """
+    Patch a launch based on the executable actually selected for it
+    rather than on args[0], which may name something else entirely
+    (i.e.: an explicit executable= override, or a custom argv[0]).
+
+    :return:
+        A tuple (new_args, new_executable) when the selected executable
+        is a script with a python shebang and the launch was patched,
+        _PATCH_UNSAFE when it is such a script but the launch cannot
+        be patched safely (the caller must preserve the original
+        launch), and None when it is not such a script at all.
+    """
+    if executable is None:
+        return None
+
+    if file_env is _SAME_AS_ENV:
+        file_env = env
+
+    is_shebang_script = False
+    try:
+        resolved = _resolve_launch_file(executable, cwd=cwd, search_path=search_path, env=file_env)
+        if resolved is None:
+            return None
+
+        shebang_info = _parse_shebang(resolved, cwd=cwd, env=file_env)
+        if shebang_info is None:
+            if _has_unsupported_python_shebang(resolved):
+                return _PATCH_UNSAFE
+            return None
+        is_shebang_script = True
+
+        if _shebang_interpreter_is_script(shebang_info, cwd=cwd, env=env):
+            return _PATCH_UNSAFE
+
+        base = args[0] if args else executable
+
+        # Build the candidate from the parsed shebang instead of the
+        # script path: patch_args keys its shebang handling off
+        # is_python(args[0]), and a script whose name happens to
+        # contain "python" would otherwise be mistaken for an
+        # interpreter and lose the script as the --file target.
+        if isinstance(base, bytes):
+            fix_type = os.fsencode
+        else:
+            fix_type = lambda s: s
+        candidate_args = (
+            [fix_type(shebang_info[0])]
+            + [fix_type(arg) for arg in shebang_info[1]]
+            + [fix_type(shebang_info[2])]
+            + list(args[1:])
+        )
+        new_args = patch_args(candidate_args, is_exec=is_exec, cwd=cwd, env=file_env)
+        if new_args == candidate_args:
+            return _PATCH_UNSAFE
+
+        # If the interpreter is itself a script, patch_args expands
+        # that second shebang level too and the rewrite retargets to
+        # the interpreter script: the executable selected below would
+        # no longer match the rewritten args, so the launch is left
+        # unchanged instead.
+        decoded_args = [os.fsdecode(arg) for arg in new_args]
+        if "--file" not in decoded_args or decoded_args[decoded_args.index("--file") + 1] != shebang_info[2]:
+            return _PATCH_UNSAFE
+
+        replacement = _get_shebang_executable(
+            resolved, candidate_args, new_args, env=env, cwd=cwd, file_env=file_env
+        )
+        if replacement is None:
+            return _PATCH_UNSAFE
+
+        return _prepend_shebang_program(new_args, shebang_info), replacement
+    except Exception:
+        # Never break a launch because patching it failed (i.e.: a
+        # path that cannot be represented in the args' type).
+        return _PATCH_UNSAFE if is_shebang_script else None
+
+
+def _patch_args_for_launch(
+    executable, args, is_exec=False, env=None, cwd=None, search_path=True, file_env=_SAME_AS_ENV
+):
+    """
+    Patch args for a launch whose executable is given separately from the
+    args (the exec/spawn/fork_exec hooks).
+
+    :return:
+        A tuple (new_args, new_executable), where new_executable is the
+        program to launch instead of executable, or None when the
+        executable must be kept as is. The executable actually selected
+        for the launch determines what runs: when it is a script with a
+        python shebang the launch is patched based on it even if
+        args[0] names something else, and when it is a different program
+        than the one args[0] describes (an explicit override) the
+        original args are returned unchanged.
+    """
+    if file_env is _SAME_AS_ENV:
+        file_env = env
+
+    # When the child's working directory is known, the shebang is parsed
+    # against it from the start: the file the child will run may differ
+    # from the one visible from this process.
+    new_args = patch_args(args, is_exec=is_exec, cwd=cwd, env=file_env)
+    if new_args != args and args:
+        try:
+            shebang_info = _parse_shebang(args[0], cwd=cwd, env=file_env)
+        except Exception:
+            shebang_info = None
+        if shebang_info is None:
+            # Patched because args[0] names a python executable: the
+            # executable needs no replacement, unless the executable
+            # actually selected is a python shebang script. When it is
+            # one but cannot be patched safely, the original launch is
+            # preserved instead of the args[0]-based rewrite.
+            selected = _patch_args_for_selected_executable(
+                executable, args, is_exec=is_exec, env=env, cwd=cwd, search_path=search_path, file_env=file_env
+            )
+            if isinstance(selected, tuple):
+                return selected
+            return (args, None) if selected is _PATCH_UNSAFE else (new_args, None)
+
+        if executable is None:
+            return args, None
+
+        executable_path = os.fsdecode(executable)
+        if not os.path.dirname(executable_path) and search_path:
+            executable_path = (
+                _which(executable_path, path=_get_env_path(file_env), cwd=cwd) or executable_path
+            )
+        elif cwd is not None and not os.path.isabs(executable_path):
+            executable_path = os.path.join(os.fsdecode(cwd), executable_path)
+        if os.path.abspath(executable_path) != os.path.abspath(shebang_info[2]):
+            # The selected executable is a different program than the
+            # one args[0] describes: patch based on it when it is a
+            # python shebang script, otherwise respect it unchanged.
+            selected = _patch_args_for_selected_executable(
+                executable, args, is_exec=is_exec, env=env, cwd=cwd, search_path=search_path, file_env=file_env
+            )
+            return selected if isinstance(selected, tuple) else (args, None)
+
+        if _shebang_interpreter_is_script(shebang_info, cwd=cwd, env=env):
+            return args, None
+
+        replacement = _get_shebang_executable(executable, args, new_args, env=env, cwd=cwd, file_env=file_env)
+        if replacement is None:
+            return args, None
+
+        return _prepend_shebang_program(new_args, shebang_info), replacement
+
+    selected = _patch_args_for_selected_executable(
+        executable, args, is_exec=is_exec, env=env, cwd=cwd, search_path=search_path, file_env=file_env
+    )
+    if isinstance(selected, tuple):
+        return selected
+
+    return new_args, None
 
 
 class InvalidTypeInArgsException(Exception):
@@ -314,7 +869,7 @@ def remove_quotes_from_args(args):
         new_args = []
         for x in args:
             if isinstance(x, Path):
-                x = x.as_posix()
+                x: str = x.as_posix()
             else:
                 if not isinstance(x, (bytes, str)):
                     raise InvalidTypeInArgsException(str(type(x)))
@@ -363,7 +918,7 @@ def quote_args(args):
         return args
 
 
-def patch_args(args, is_exec=False):
+def patch_args(args, is_exec=False, cwd=None, env=None):
     """
     :param list args:
         Arguments to patch.
@@ -371,6 +926,14 @@ def patch_args(args, is_exec=False):
     :param bool is_exec:
         If it's an exec, the current process will be replaced (this means we have
         to keep the same ppid).
+
+    :param str cwd:
+        The working directory the child process will run in, when known
+        (used to resolve a script's shebang as the child would see it).
+
+    :param env:
+        The environment the child process will run with, when known
+        (used to resolve a bare script name through the child's PATH).
     """
     try:
         pydev_log.debug("Patching args: %s", args)
@@ -390,9 +953,27 @@ def patch_args(args, is_exec=False):
         if not unquoted_args:
             return original_args
 
-        if not is_python(unquoted_args[0]):
+        # A file with a python shebang is a script even when its name
+        # happens to look like an interpreter (is_python matches names
+        # containing "python"), so the shebang is checked first: a real
+        # interpreter binary has no shebang and falls through to the
+        # is_python handling below.
+        shebang_info = _parse_shebang(unquoted_args[0], cwd=cwd, env=env)
+        if shebang_info is None and not is_python(unquoted_args[0]):
             pydev_log.debug("Process is not python, returning.")
             return original_args
+
+        if shebang_info is not None:
+            # The executable is a script with a python shebang: rewrite the
+            # args to run it through that interpreter so it can be patched.
+            interpreter, interpreter_args, script, _via_env, _program = shebang_info
+            fix_type = lambda s: _get_str_type_compatible(unquoted_args[0], s)
+            unquoted_args = (
+                [fix_type(interpreter)]
+                + [fix_type(arg) for arg in interpreter_args]
+                + [fix_type(script)]
+                + unquoted_args[1:]
+            )
 
         # Note: we create a copy as string to help with analyzing the arguments, but
         # the final list should have items from the unquoted_args as they were initially.
@@ -422,17 +1003,17 @@ def patch_args(args, is_exec=False):
         #
         # python -O -Q old -v -c "import sys;print(sys)"
 
-        params_with_combinable_arg = set(("W", "X", "Q", "c", "m"))
+        params_with_combinable_arg: set[Literal['W', 'X', 'Q', 'c', 'm']] = set(("W", "X", "Q", "c", "m"))
 
         module_name = None
-        before_module_flag = ""
+        before_module_flag: str = ""
         module_name_i_start = -1
         module_name_i_end = -1
 
         code = None
         code_i = -1
         code_i_end = -1
-        code_flag = ""
+        code_flag: str = ""
 
         filename = None
         filename_i = -1
@@ -471,15 +1052,15 @@ def patch_args(args, is_exec=False):
                             # python -qmtest
                             before_module_flag = arg_as_str[:j]  # before_module_flag would then be "-q"
                             if before_module_flag == "-":
-                                before_module_flag = ""
-                            module_name_i_start = i
+                                before_module_flag: str = ""
+                            module_name_i_start: int = i
                             if not remainder:
                                 module_name = unquoted_args[i + 1]
-                                module_name_i_end = i + 1
+                                module_name_i_end: int = i + 1
                             else:
                                 # i.e.: python -qmtest should provide 'test' as the module_name
                                 module_name = unquoted_args[i][j + 1 :]
-                                module_name_i_end = module_name_i_start
+                                module_name_i_end: int = module_name_i_start
                             break_out = True
                             break
 
@@ -493,12 +1074,12 @@ def patch_args(args, is_exec=False):
                             if not remainder:
                                 # arg_as_str is something as "-qc", "import sys"
                                 code = unquoted_args[i + 1]
-                                code_i_end = i + 2
+                                code_i_end: int = i + 2
                             else:
                                 # if arg_as_str is something as "-qcimport sys"
                                 code = remainder  # code would be "import sys"
-                                code_i_end = i + 1
-                            code_i = i
+                                code_i_end: int = i + 1
+                            code_i: int = i
                             break_out = True
                             break
 
@@ -519,7 +1100,7 @@ def patch_args(args, is_exec=False):
                 # So, we should support whatever runpy.run_path
                 # supports in this case.
 
-                filename_i = i
+                filename_i: int = i
 
                 if _is_managed_arg(filename):  # no need to add pydevd twice
                     pydev_log.debug("Skipped monkey-patching as pydevd.py is in args already.")
@@ -543,7 +1124,7 @@ def patch_args(args, is_exec=False):
 
                 return quote_args(new_args)
 
-        first_non_vm_index = max(filename_i, module_name_i_start)
+        first_non_vm_index: int = max(filename_i, module_name_i_start)
         if first_non_vm_index == -1:
             pydev_log.debug("Unable to fix arguments to attach debugger on subprocess (could not resolve filename nor module name).")
             return original_args
@@ -558,7 +1139,7 @@ def patch_args(args, is_exec=False):
         if before_module_flag:
             new_args.append(before_module_flag)
 
-        add_module_at = len(new_args) + 1
+        add_module_at: int = len(new_args) + 1
 
         new_args.extend(
             setup_to_argv(
@@ -601,11 +1182,11 @@ def str_to_args_windows(args):
     ARG = 1
     IN_DOUBLE_QUOTE = 2
 
-    state = DEFAULT
+    state: int = DEFAULT
     backslashes = 0
-    buf = ""
+    buf: str = ""
 
-    args_len = len(args)
+    args_len: int = len(args)
     for i in range(args_len):
         ch = args[i]
         if ch == "\\":
@@ -618,7 +1199,7 @@ def str_to_args_windows(args):
                     buf += "\\"
                 if backslashes == 1:
                     if state == DEFAULT:
-                        state = ARG
+                        state: int = ARG
 
                     buf += '"'
                     backslashes = 0
@@ -627,7 +1208,7 @@ def str_to_args_windows(args):
             else:
                 # false alarm, treat passed backslashes literally...
                 if state == DEFAULT:
-                    state = ARG
+                    state: int = ARG
 
                 while backslashes > 0:
                     backslashes -= 1
@@ -638,16 +1219,16 @@ def str_to_args_windows(args):
                 # skip
                 continue
             elif state == ARG:
-                state = DEFAULT
+                state: int = DEFAULT
                 result.append(buf)
-                buf = ""
+                buf: str = ""
                 continue
 
         if state in (DEFAULT, ARG):
             if ch == '"':
-                state = IN_DOUBLE_QUOTE
+                state: int = IN_DOUBLE_QUOTE
             else:
-                state = ARG
+                state: int = ARG
                 buf += ch
 
         elif state == IN_DOUBLE_QUOTE:
@@ -659,7 +1240,7 @@ def str_to_args_windows(args):
                     buf += '"'
                     i += 1
                 else:
-                    state = ARG
+                    state: int = ARG
             else:
                 buf += ch
 
@@ -677,12 +1258,12 @@ def patch_arg_str_win(arg_str):
     # Fix https://youtrack.jetbrains.com/issue/PY-9767 (args may be empty)
     if not args or not is_python(args[0]):
         return arg_str
-    arg_str = " ".join(patch_args(args))
+    arg_str: str = " ".join(patch_args(args))
     pydev_log.debug("New args: %s", arg_str)
     return arg_str
 
 
-def monkey_patch_module(module, funcname, create_func):
+def monkey_patch_module(module, funcname, create_func) -> None:
     if hasattr(module, funcname):
         original_name = "original_" + funcname
         if not hasattr(module, original_name):
@@ -690,11 +1271,11 @@ def monkey_patch_module(module, funcname, create_func):
             setattr(module, funcname, create_func(original_name))
 
 
-def monkey_patch_os(funcname, create_func):
+def monkey_patch_os(funcname, create_func) -> None:
     monkey_patch_module(os, funcname, create_func)
 
 
-def warn_multiproc():
+def warn_multiproc() -> None:
     pass  # TODO: Provide logging as messages to the IDE.
     # pydev_log.error_once(
     #     "pydev debugger: New process is launching (breakpoints won't work in the new process).\n"
@@ -722,7 +1303,11 @@ def create_execl(original_name):
         os.execlpe(file, arg0, arg1, ..., env)
         """
         if _get_apply_arg_patching():
-            args = patch_args(args, is_exec=True)
+            args, executable = _patch_args_for_launch(
+                path, args, is_exec=True, search_path=_uses_path_search(original_name)
+            )
+            if executable is not None:
+                path = executable
             send_process_created_message()
             send_process_about_to_be_replaced()
 
@@ -738,7 +1323,11 @@ def create_execv(original_name):
         os.execvp(file, args)
         """
         if _get_apply_arg_patching():
-            args = patch_args(args, is_exec=True)
+            args, executable = _patch_args_for_launch(
+                path, args, is_exec=True, search_path=_uses_path_search(original_name)
+            )
+            if executable is not None:
+                path = executable
             send_process_created_message()
             send_process_about_to_be_replaced()
 
@@ -755,7 +1344,15 @@ def create_execve(original_name):
 
     def new_execve(path, args, env):
         if _get_apply_arg_patching():
-            args = patch_args(args, is_exec=True)
+            args, executable = _patch_args_for_launch(
+                path,
+                args,
+                is_exec=True,
+                env=env,
+                search_path=_uses_path_search(original_name),
+            )
+            if executable is not None:
+                path = executable
             send_process_created_message()
             send_process_about_to_be_replaced()
 
@@ -771,7 +1368,11 @@ def create_spawnl(original_name):
         os.spawnlp(mode, file, arg0, arg1, ...)
         """
         if _get_apply_arg_patching():
-            args = patch_args(args)
+            args, executable = _patch_args_for_launch(
+                path, args, search_path=_uses_path_search(original_name)
+            )
+            if executable is not None:
+                path = executable
             send_process_created_message()
 
         return getattr(os, original_name)(mode, path, *args)
@@ -786,7 +1387,11 @@ def create_spawnv(original_name):
         os.spawnvp(mode, file, args)
         """
         if _get_apply_arg_patching():
-            args = patch_args(args)
+            args, executable = _patch_args_for_launch(
+                path, args, search_path=_uses_path_search(original_name)
+            )
+            if executable is not None:
+                path = executable
             send_process_created_message()
 
         return getattr(os, original_name)(mode, path, args)
@@ -802,7 +1407,11 @@ def create_spawnve(original_name):
 
     def new_spawnve(mode, path, args, env):
         if _get_apply_arg_patching():
-            args = patch_args(args)
+            args, executable = _patch_args_for_launch(
+                path, args, env=env, search_path=_uses_path_search(original_name)
+            )
+            if executable is not None:
+                path = executable
             send_process_created_message()
 
         return getattr(os, original_name)(mode, path, args, env)
@@ -817,12 +1426,108 @@ def create_posix_spawn(original_name):
 
     def new_posix_spawn(executable, args, env, **kwargs):
         if _get_apply_arg_patching():
-            args = patch_args(args)
+            # posix_spawnp searches for the file using this process's
+            # PATH, not the child environment's: only the env-shebang
+            # interpreter resolution uses the child environment.
+            args, shebang_executable = _patch_args_for_launch(
+                executable,
+                args,
+                env=env,
+                search_path=_uses_path_search(original_name),
+                file_env=None,
+            )
+            if shebang_executable is not None:
+                executable = shebang_executable
             send_process_created_message()
 
         return getattr(os, original_name)(executable, args, env, **kwargs)
 
     return new_posix_spawn
+
+
+_SHEBANG_WINDOW = 512 if sys.platform == "darwin" else 256
+
+
+def _select_fork_exec_executable(executable_list, cwd=None):
+    """
+    The entry of fork_exec's executable list to base patching on: the
+    first entry that exists (relative entries resolve against the
+    child's working directory). fork_exec tries each entry in order
+    until an execve succeeds, but which entry that turns out to be
+    cannot be predicted reliably from this process: the child's cwd,
+    credentials, permissions, mounts or binfmt handlers may differ,
+    or change before the exec (i.e.: through preexec_fn). So no later
+    entry is ever substituted for the first existing one based on
+    probing: if that entry is not a patchable python shebang script,
+    the launch is left unchanged.
+    """
+    for candidate in executable_list:
+        candidate_path = candidate
+        if cwd is not None and not os.path.isabs(os.fsdecode(candidate)):
+            candidate_path = os.path.join(os.fsdecode(cwd), os.fsdecode(candidate))
+        if os.path.isfile(candidate_path):
+            return candidate
+    return None
+
+
+def _fork_exec_child_setup_may_change_viability(other_args):
+    """
+    Whether fork_exec's child setup can change whether the selected
+    executable can be executed after this process checks it: a
+    preexec_fn (the only callable among fork_exec's arguments after
+    the environment) can change anything in the child before exec,
+    and the gid, extra groups and uid applied in the child decide
+    which permission bits apply to it. Those three always sit just
+    before the child umask and the preexec_fn, which is the last
+    argument except in CPython versions that append a boolean
+    allow_vfork flag after it, so they are located from the
+    preexec_fn rather than by absolute position.
+    """
+    for arg in other_args[5:]:
+        if callable(arg):
+            return True
+    if len(other_args) < 20:
+        return False
+    preexec_index = -2 if isinstance(other_args[-1], bool) else -1
+    gid = other_args[preexec_index - 4]
+    extra_groups = other_args[preexec_index - 3]
+    uid = other_args[preexec_index - 2]
+    return gid is not None or extra_groups is not None or uid is not None
+
+
+def _patch_fork_exec_args(args, other_args):
+    """
+    Shared patching for the fork_exec hooks: select the executable
+    from the executable list and patch the launch based on it,
+    replacing the list with the program to launch through when the
+    selection is a python shebang script.
+    """
+    env_list = other_args[4] if len(other_args) > 4 else None
+    cwd = other_args[3] if len(other_args) > 3 else None
+    actual_executable = None
+    existing = []
+    if other_args:
+        actual_executable = _select_fork_exec_executable(other_args[0], cwd=cwd)
+        for candidate in other_args[0]:
+            candidate_path = candidate
+            if cwd is not None and not os.path.isabs(os.fsdecode(candidate)):
+                candidate_path = os.path.join(os.fsdecode(cwd), os.fsdecode(candidate))
+            if os.path.isfile(candidate_path):
+                existing.append(candidate)
+    # The selected entry is a literal path (the list is already the
+    # result of the caller's PATH expansion): it must not be searched
+    # through PATH again, which could select a different file.
+    new_args, executable = _patch_args_for_launch(
+        actual_executable, args, env=env_list, cwd=cwd, search_path=False
+    )
+    if executable is not None and (len(existing) > 1 or _fork_exec_child_setup_may_change_viability(other_args)):
+        return args, other_args
+    args = new_args
+    if executable is not None and other_args:
+        if other_args[0] and isinstance(other_args[0][0], bytes) != isinstance(executable, bytes):
+            executable = _get_str_type_compatible(other_args[0][0], executable)
+        other_args = ((executable,),) + other_args[1:]
+    return args, other_args
 
 
 def create_fork_exec(original_name):
@@ -834,7 +1539,7 @@ def create_fork_exec(original_name):
         import _posixsubprocess  # @UnresolvedImport
 
         if _get_apply_arg_patching():
-            args = patch_args(args)
+            args, other_args = _patch_fork_exec_args(args, other_args)
             send_process_created_message()
 
         return getattr(_posixsubprocess, original_name)(args, *other_args)
@@ -847,7 +1552,7 @@ def create_warn_fork_exec(original_name):
     _posixsubprocess.fork_exec(args, executable_list, close_fds, ... (13 more))
     """
 
-    def new_warn_fork_exec(*args):
+    def new_warn_fork_exec(*args) -> os.Any | None:
         try:
             import _posixsubprocess
 
@@ -868,7 +1573,7 @@ def create_subprocess_fork_exec(original_name):
         import subprocess
 
         if _get_apply_arg_patching():
-            args = patch_args(args)
+            args, other_args = _patch_fork_exec_args(args, other_args)
             send_process_created_message()
 
         return getattr(subprocess, original_name)(args, *other_args)
@@ -881,7 +1586,7 @@ def create_subprocess_warn_fork_exec(original_name):
     subprocess._fork_exec(args, executable_list, close_fds, ... (13 more))
     """
 
-    def new_warn_fork_exec(*args):
+    def new_warn_fork_exec(*args) -> os.Any | None:
         try:
             import subprocess
 
@@ -929,13 +1634,13 @@ def create_CreateProcessWarnMultiproc(original_name):
     return new_CreateProcess
 
 
-def create_fork(original_name):
+def create_fork(original_name) -> Callable[[], Any]:
     def new_fork():
         # A simple fork will result in a new python process
         is_new_python_process = True
-        frame = sys._getframe()
+        frame: sys.FrameType = sys._getframe()
 
-        apply_arg_patch = _get_apply_arg_patching()
+        apply_arg_patch: os.Any | bool = _get_apply_arg_patching()
 
         is_subprocess_fork = False
         while frame is not None:
@@ -944,18 +1649,18 @@ def create_fork(original_name):
                 # If we're actually in subprocess.Popen creating a child, it may
                 # result in something which is not a Python process, (so, we
                 # don't want to connect with it in the forked version).
-                executable = frame.f_locals.get("executable")
+                executable: os.Any | None = frame.f_locals.get("executable")
                 if executable is not None:
                     is_new_python_process = False
                     if is_python(executable):
                         is_new_python_process = True
                 break
 
-            frame = frame.f_back
+            frame: sys.FrameType | None = frame.f_back
         frame = None  # Just make sure we don't hold on to it.
 
-        protocol = pydevd_constants.get_protocol()
-        debug_mode = PydevdCustomization.DEBUG_MODE
+        protocol: str = pydevd_constants.get_protocol()
+        debug_mode: str = PydevdCustomization.DEBUG_MODE
 
         child_process = getattr(os, original_name)()  # fork
         if not child_process:
@@ -973,19 +1678,19 @@ def create_fork(original_name):
     return new_fork
 
 
-def send_process_created_message():
-    py_db = get_global_debugger()
+def send_process_created_message() -> None:
+    py_db: None = get_global_debugger()
     if py_db is not None:
         py_db.send_process_created_message()
 
 
-def send_process_about_to_be_replaced():
-    py_db = get_global_debugger()
+def send_process_about_to_be_replaced() -> None:
+    py_db: None = get_global_debugger()
     if py_db is not None:
         py_db.send_process_about_to_be_replaced()
 
 
-def patch_new_process_functions():
+def patch_new_process_functions() -> None:
     # os.execl(path, arg0, arg1, ...)
     # os.execle(path, arg0, arg1, ..., env)
     # os.execlp(file, arg0, arg1, ...)
@@ -1050,7 +1755,7 @@ def patch_new_process_functions():
             monkey_patch_module(_subprocess, "CreateProcess", create_CreateProcess)
 
 
-def patch_new_process_functions_with_warning():
+def patch_new_process_functions_with_warning() -> None:
     monkey_patch_os("execl", create_warn_multiproc)
     monkey_patch_os("execle", create_warn_multiproc)
     monkey_patch_os("execlp", create_warn_multiproc)
@@ -1096,15 +1801,15 @@ def patch_new_process_functions_with_warning():
 
 
 class _NewThreadStartupWithTrace:
-    def __init__(self, original_func, args, kwargs):
-        self.original_func = original_func
-        self.args = args
-        self.kwargs = kwargs
+    def __init__(self, original_func, args, kwargs) -> None:
+        self.original_func: Any = original_func
+        self.args: Any = args
+        self.kwargs: Any = kwargs
 
     def __call__(self):
         # We monkey-patch the thread creation so that this function is called in the new thread. At this point
         # we notify of its creation and start tracing it.
-        py_db = get_global_debugger()
+        py_db: None = get_global_debugger()
 
         thread_id = None
         if py_db is not None:
@@ -1112,11 +1817,11 @@ class _NewThreadStartupWithTrace:
             # the start_new_thread internal machinery and thread._bootstrap has not finished), so, the code below needs
             # to make sure that we use the current thread bound to the original function and not use
             # threading.current_thread() unless we're sure it's a dummy thread.
-            t = getattr(self.original_func, "__self__", getattr(self.original_func, "im_self", None))
+            t: os.Any | None = getattr(self.original_func, "__self__", getattr(self.original_func, "im_self", None))
             if not isinstance(t, threading.Thread):
                 # This is not a threading.Thread but a Dummy thread (so, get it as a dummy thread using
                 # currentThread).
-                t = threading.current_thread()
+                t: threading.Thread = threading.current_thread()
 
             if not getattr(t, "is_pydev_daemon_thread", False):
                 thread_id = get_current_thread_id(t)
@@ -1144,10 +1849,10 @@ class _NewThreadStartupWithTrace:
 
 
 class _NewThreadStartupWithoutTrace:
-    def __init__(self, original_func, args, kwargs):
-        self.original_func = original_func
-        self.args = args
-        self.kwargs = kwargs
+    def __init__(self, original_func, args, kwargs) -> None:
+        self.original_func: Any = original_func
+        self.args: Any = args
+        self.kwargs: Any = kwargs
 
     def __call__(self):
         return self.original_func(*self.args, **self.kwargs)
@@ -1172,12 +1877,12 @@ def _get_threading_modules_to_patch():
 threading_modules_to_patch = _get_threading_modules_to_patch()
 
 
-def patch_thread_module(thread_module):
+def patch_thread_module(thread_module) -> None:
     # Note: this is needed not just for the tracing, but to have an early way to
     # notify that a thread was created (i.e.: tests_python.test_debugger_json.test_case_started_exited_threads_protocol)
-    start_thread_attrs = ["_start_new_thread", "start_new_thread", "start_new"]
-    start_joinable_attrs = ["start_joinable_thread", "_start_joinable_thread"]
-    check = start_thread_attrs + start_joinable_attrs
+    start_thread_attrs: list[str] = ["_start_new_thread", "start_new_thread", "start_new"]
+    start_joinable_attrs: list[str] = ["start_joinable_thread", "_start_joinable_thread"]
+    check: list[str] = start_thread_attrs + start_joinable_attrs
 
     replace_attrs = []
     for attr in check:
@@ -1240,12 +1945,12 @@ def patch_thread_module(thread_module):
             setattr(thread_module, attr, pydev_start_new_thread)
 
 
-def patch_thread_modules():
+def patch_thread_modules() -> None:
     for t in threading_modules_to_patch:
         patch_thread_module(t)
 
 
-def undo_patch_thread_modules():
+def undo_patch_thread_modules() -> None:
     for t in threading_modules_to_patch:
         try:
             t.start_new_thread = t._original_start_new_thread
@@ -1273,7 +1978,7 @@ def undo_patch_thread_modules():
             pass
 
 
-def disable_trace_thread_modules():
+def disable_trace_thread_modules() -> None:
     """
     Can be used to temporarily stop tracing threads created with thread.start_new_thread.
     """
@@ -1281,7 +1986,7 @@ def disable_trace_thread_modules():
     _UseNewThreadStartup = _NewThreadStartupWithoutTrace
 
 
-def enable_trace_thread_modules():
+def enable_trace_thread_modules() -> None:
     """
     Can be used to start tracing threads created with thread.start_new_thread again.
     """

@@ -13,6 +13,7 @@ from typing import Dict, Optional, Tuple, Any
 from os.path import basename, splitext
 
 from _pydev_bundle import pydev_log
+from _pydev_bundle.pydev_is_thread_alive import is_thread_alive as pydevd_is_thread_alive
 from _pydevd_bundle import pydevd_dont_trace
 from _pydevd_bundle.pydevd_constants import (
     IS_PY313_OR_GREATER,
@@ -189,6 +190,13 @@ def _get_bootstrap_frame(depth: int) -> Tuple[Optional[FrameType], bool]:
         return f_bootstrap, is_bootstrap_frame_internal
 
 
+class UnhandledExceptionTag:
+    """
+    Tag that is attached to exceptions so we can compare the instance without a strong reference
+    See issue https://github.com/microsoft/debugpy/issues/1999
+    """
+
+
 # fmt: off
 # IFDEF CYTHON
 # cdef _get_unhandled_exception_frame(exc, int depth):
@@ -197,12 +205,22 @@ def _get_unhandled_exception_frame(exc, depth: int) -> Optional[FrameType]:
 # ENDIF
 # fmt: on
     try:
-        # Unhandled frame has to be from the same exception.
-        if _thread_local_info.f_unhandled_exc is exc:
+        tag = exc.__dict__.setdefault('__pydevd_tag__', UnhandledExceptionTag())
+    except:
+        tag = exc
+
+    try:
+        if _thread_local_info.f_reported_unhandled_exc_tag is tag:
+            return None
+    except AttributeError:
+        pass
+
+    try:
+        if _thread_local_info.f_unhandled_exc_tag is tag:
             return _thread_local_info.f_unhandled_frame
         else:
             del _thread_local_info.f_unhandled_frame
-            del _thread_local_info.f_unhandled_exc
+            del _thread_local_info.f_unhandled_exc_tag
             raise AttributeError('Not the same exception')
     except:
         f_unhandled = _getframe(depth)
@@ -242,7 +260,7 @@ def _get_unhandled_exception_frame(exc, depth: int) -> Optional[FrameType]:
 
         if f_unhandled is not None:
             _thread_local_info.f_unhandled_frame = f_unhandled
-            _thread_local_info.f_unhandled_exc = exc
+            _thread_local_info.f_unhandled_exc_tag = tag
             return _thread_local_info.f_unhandled_frame
 
         return f_unhandled
@@ -294,7 +312,7 @@ class ThreadInfo:
         elif self._use_is_stopped:
             return not self.thread._is_stopped
         else:
-            return not self.thread._handle.is_done()
+            return pydevd_is_thread_alive(self.thread)
 
 
 class _DeleteDummyThreadOnDel:
@@ -340,7 +358,7 @@ def _create_thread_info(depth):
         if f_bootstrap_frame.f_code.co_name in ("__bootstrap_inner", "_bootstrap_inner", "is_alive"):
             # Note: be careful not to use threading.current_thread to avoid creating a dummy thread.
             t = f_bootstrap_frame.f_locals.get("self")
-            if not isinstance(t, threading.Thread):
+            if not isinstance(t, threading.Thread) or getattr(t, "ident", None) != thread_ident:
                 t = None
 
         elif f_bootstrap_frame.f_code.co_name in ("_exec", "__call__"):
@@ -508,7 +526,6 @@ class _CodeLineInfo:
     # ENDIF
     # fmt: on
 
-
 # Note: this method has a version in cython too
 # fmt: off
 # IFDEF CYTHON
@@ -655,7 +672,7 @@ def _get_func_code_info(code_obj, frame_or_depth) -> FuncCodeInfo:
     func_code_info.filtered_out_force_checked = py_db.apply_files_filter(frame, func_code_info.abs_path_filename, True)
 
     if py_db.is_files_filter_enabled:
-        func_code_info.always_filtered_out = func_code_info.filtered_out_force_checked
+        func_code_info.always_filtered_out = py_db.apply_files_filter(frame, func_code_info.abs_path_filename, False)
         if func_code_info.always_filtered_out:
             _code_to_func_code_info_cache[code_obj] = func_code_info
             return func_code_info
@@ -950,6 +967,9 @@ def _unwind_event(code, instruction, exc):
     break_on_uncaught_exceptions = py_db.break_on_uncaught_exceptions
     if break_on_uncaught_exceptions:
         if frame is _get_unhandled_exception_frame(exc, 1):
+            _thread_local_info.f_reported_unhandled_exc_tag = _thread_local_info.f_unhandled_exc_tag
+            del _thread_local_info.f_unhandled_exc_tag
+            del _thread_local_info.f_unhandled_frame
             stop_on_unhandled_exception(py_db, thread_info.thread, thread_info.additional_info, arg)
             return
 
@@ -1122,7 +1142,12 @@ def _return_event(code, instruction, retval):
         if func_code_info.plugin_return_stepping:
             _plugin_stepping(py_db, step_cmd, "return", frame, thread_info)
         return
-
+    
+    if info.pydev_state == STATE_SUSPEND:
+        # We're already suspended, don't handle any more events on this thread.
+        _do_wait_suspend(py_db, thread_info, frame, "return", None)
+        return
+    
     # Python line stepping
     stop_frame = info.pydev_step_stop
     if step_cmd in (CMD_STEP_INTO, CMD_STEP_INTO_MY_CODE, CMD_STEP_INTO_COROUTINE, CMD_THREAD_SUSPEND):
@@ -1331,6 +1356,7 @@ def _stop_on_breakpoint(
             py_db.writer.add_command(cmd)
 
     if stop:
+        additional_info.hit_breakpoint_ids = [bp.breakpoint_id]
         py_db.set_suspend(
             thread_info.thread,
             stop_reason,
@@ -1343,6 +1369,7 @@ def _stop_on_breakpoint(
     elif stop_on_plugin_breakpoint:
         stop_at_frame = py_db.plugin.suspend(py_db, thread_info.thread, frame, bp_type)
         if stop_at_frame and thread_info.additional_info.pydev_state == STATE_SUSPEND:
+            additional_info.hit_breakpoint_ids = [bp.breakpoint_id]
             _do_wait_suspend(py_db, thread_info, stop_at_frame, "line", None)
         return
 
@@ -1521,7 +1548,10 @@ def _internal_line_event(func_code_info, frame, line):
     # print('line event', info.pydev_state, line, threading.current_thread(), code)
     # If we reached here, it was not filtered out.
 
-    if func_code_info.breakpoint_found:
+    # Skipped while the thread is already suspended, as pydevd_frame does: otherwise a
+    # thread suspended by another thread's stop reports its own breakpoint on waking,
+    # producing a second stopped event for what is a single all-threads stop.
+    if func_code_info.breakpoint_found and info.pydev_state != STATE_SUSPEND:
         bp = None
         stop = False
         stop_on_plugin_breakpoint = False
@@ -1848,6 +1878,51 @@ def stop_monitoring(all_threads=False):
                 return
         # print('stop monitoring, thread=', thread_info.thread)
         thread_info.trace = False
+
+
+# fmt: off
+# IFDEF CYTHON
+# cpdef bint suspend_current_thread_tracing():
+#     cdef ThreadInfo thread_info
+# ELSE
+def suspend_current_thread_tracing():
+# ENDIF
+# fmt: on
+    """
+    Suspends tracing for the current thread and returns the previous state,
+    to be restored with resume_current_thread_tracing().
+    """
+    try:
+        thread_info = _thread_local_info.thread_info
+    except:
+        # Create the ThreadInfo if missing; monitoring events create it with
+        # tracing enabled by default, which would defeat the suspension.
+        thread_info = _get_thread_info(True, 1)
+        if thread_info is None:
+            return False
+    previous_state = thread_info.trace
+    thread_info.trace = False
+    return previous_state
+
+
+# fmt: off
+# IFDEF CYTHON
+# cpdef resume_current_thread_tracing():
+#     cdef ThreadInfo thread_info
+# ELSE
+def resume_current_thread_tracing():
+# ENDIF
+# fmt: on
+    """
+    Resumes tracing for the current thread.
+    """
+    try:
+        thread_info = _thread_local_info.thread_info
+    except:
+        thread_info = _get_thread_info(True, 1)
+        if thread_info is None:
+            return
+    thread_info.trace = True
 
 
 def update_monitor_events(suspend_requested: Optional[bool]=None) -> None:

@@ -390,12 +390,16 @@ class JsonFacade(object):
             ret[msg.__class__] = msg
         return ret
 
-    def write_continue(self, wait_for_response=True, thread_id="*"):
-        continue_request = self.write_request(pydevd_schema.ContinueRequest(pydevd_schema.ContinueArguments(threadId=thread_id)))
+    def write_continue(self, wait_for_response=True, thread_id="*", single_thread=False):
+        arguments = pydevd_schema.ContinueArguments(threadId=thread_id)
+        if single_thread:
+            arguments.singleThread = True
+        continue_request = self.write_request(pydevd_schema.ContinueRequest(arguments))
 
         if wait_for_response:
-            if thread_id != "*":
-                # event, response may be sent in any order
+            if single_thread:
+                # When singleThread=True, only the specified thread resumes.
+                # ContinuedEvent and ContinueResponse may arrive in any order.
                 msg1 = self.wait_for_json_message((ContinuedEvent, ContinueResponse))
                 msg2 = self.wait_for_json_message((ContinuedEvent, ContinueResponse))
                 by_type = self._by_type(msg1, msg2)
@@ -406,8 +410,10 @@ class JsonFacade(object):
                 assert continued_ev.body.allThreadsContinued == False
                 assert continue_response.body.allThreadsContinued == False
             else:
-                # The continued event is received before the response.
-                self.wait_for_continued_event(all_threads_continued=True)
+                # Default: all threads resume regardless of the threadId sent.
+                # Per the DAP spec, singleThread must be explicitly True to
+                # resume only one thread. Wait for the continue response with
+                # allThreadsContinued=True.
                 continue_response = self.wait_for_response(continue_request)
                 assert continue_response.body.allThreadsContinued
 
@@ -800,10 +806,43 @@ def test_case_json_suspend_notification(case_setup_dap):
         json_facade.write_make_initial_run()
 
         json_hit = json_facade.wait_for_thread_stopped(line=break1_line)
+        # Per the DAP spec, a ContinueRequest without singleThread=True must resume
+        # all threads even when a specific threadId is provided. Verify the response
+        # has allThreadsContinued=True (the correct behavior).
         json_facade.write_continue(thread_id=json_hit.thread_id)
 
         json_hit = json_facade.wait_for_thread_stopped(line=break1_line)
         json_facade.write_continue(thread_id=json_hit.thread_id, wait_for_response=False)
+
+        writer.finished_ok = True
+
+
+def test_case_json_continue_all_threads(case_setup_dap):
+    """Regression test: ContinueRequest with a specific threadId (no singleThread=True)
+    must resume ALL threads, not just the requested one. This tests the fix for the
+    in-process debug adapter scenario where the adapter does not transform threadId to '*'.
+    """
+    with case_setup_dap.test_file("_debugger_case_multi_threads_continue.py") as writer:
+        json_facade = JsonFacade(writer)
+        # Simulate the in-process adapter: disable single notification mode.
+        # In this mode the server receives a specific threadId (not '*') directly
+        # from the client without the adapter transforming it.
+        json_facade.writer.write_multi_threads_single_notification(False)
+        break_line = writer.get_line_index_with_content("Break here")
+        json_facade.write_launch()
+        json_facade.write_set_breakpoints(break_line)
+        json_facade.write_make_initial_run()
+
+        # Wait for the breakpoint to be hit.
+        json_hit = json_facade.wait_for_thread_stopped(line=break_line)
+
+        # Send ContinueRequest with the specific thread's id (no singleThread=True).
+        # Per the DAP spec this must resume ALL threads, not just the specified one.
+        # The response must have allThreadsContinued=True.
+        # NOTE: If the fix regresses, the secondary thread stays blocked on
+        # stop_event.wait() and the debuggee hangs on t.join(), causing a test
+        # timeout rather than an explicit assertion failure.
+        json_facade.write_continue(thread_id=json_hit.thread_id)
 
         writer.finished_ok = True
 
@@ -881,6 +920,80 @@ def test_case_throw_exc_reason(case_setup_dap):
             ("20", "", "foobar"),
             ("23", "", "<module>"),
         ], "Did not find the expected names in:\n%s" % (body.details.stackTrace,)
+
+        json_facade.write_continue()
+
+        writer.finished_ok = True
+
+
+def test_case_chained_exception_variables(case_setup_dap, pyfile):
+    """
+    When stopped on a chained exception, variable evaluation must work for
+    frames belonging to the chained (cause) exception, not just the primary one.
+    """
+
+    @pyfile
+    def target():
+        def inner():
+            cause_var = "from_cause"  # noqa
+            raise RuntimeError("the cause")
+
+        def outer():
+            outer_var = "from_outer"  # noqa
+            try:
+                inner()
+            except Exception as e:
+                raise ValueError("the effect") from e  # raise line
+
+        outer()
+
+    def check_test_suceeded_msg(self, stdout, stderr):
+        return "the cause" in "".join(stderr)
+
+    def additional_output_checks(writer, stdout, stderr):
+        assert 'raise RuntimeError("the cause")' in stderr
+        assert 'raise ValueError("the effect") from e' in stderr
+
+    with case_setup_dap.test_file(
+        target,
+        EXPECTED_RETURNCODE=1,
+        check_test_suceeded_msg=check_test_suceeded_msg,
+        additional_output_checks=additional_output_checks,
+    ) as writer:
+        json_facade = JsonFacade(writer)
+
+        json_facade.write_launch(justMyCode=False)
+        json_facade.write_set_exception_breakpoints(["uncaught"])
+        json_facade.write_make_initial_run()
+
+        json_hit = json_facade.wait_for_thread_stopped(
+            reason="exception", line=writer.get_line_index_with_content("raise line")
+        )
+
+        stack_frames = json_hit.stack_trace_response.body.stackFrames
+
+        # Find the chained exception frames.
+        chained_frames = [f for f in stack_frames if f["name"].startswith("[Chained Exc:")]
+        assert len(chained_frames) > 0, "Expected chained exception frames in stack trace"
+
+        # Verify variables can be retrieved for chained frames (this is the
+        # operation that previously failed with "Unable to find thread to
+        # evaluate variable reference.").
+        for chained_frame in chained_frames:
+            variables_response = json_facade.get_variables_response(chained_frame["id"])
+            assert variables_response.success
+
+        # Find the inner() chained frame and verify its local variable.
+        inner_frames = [f for f in chained_frames if "inner" in f["name"]]
+        assert len(inner_frames) == 1
+        variables_response = json_facade.get_variables_response(inner_frames[0]["id"])
+        var_names = [v["name"] for v in variables_response.body.variables]
+        assert "cause_var" in var_names, "Expected 'cause_var' in chained frame variables, got: %s" % var_names
+
+        # Also verify that primary frame variables still work.
+        primary_frame_id = json_hit.frame_id
+        variables_response = json_facade.get_variables_response(primary_frame_id)
+        assert variables_response.success
 
         json_facade.write_continue()
 
@@ -3520,9 +3633,9 @@ def test_evaluate(case_setup_dap):
         # Ok, 'foo_value' is now set in 'email' module.
         exec_response = json_facade.evaluate("email.foo_value")
 
-        # We don't actually get variables without a frameId, we can just evaluate and observe side effects
-        # (so, the result is always empty -- or an error).
-        assert exec_response.body.result == ""
+        # Without a frameId the exec path is used, which now returns the result
+        # for eval-able expressions.
+        assert exec_response.body.result == "True"
 
         json_facade.write_continue()
 
@@ -6065,6 +6178,35 @@ def test_debugger_case_deadlock_thread_eval(case_setup_dap):
         writer.finished_ok = True
 
 
+def test_debugger_case_deadlock_thread_variables(case_setup_dap):
+    # Expanding a variable whose property getter blocks on another (suspended) thread must not
+    # deadlock the debugger: the other threads should be resumed until the resolution finishes.
+
+    def get_environ(self):
+        env = os.environ.copy()
+        env["PYDEVD_UNBLOCK_THREADS_ON_VARIABLES_TIMEOUT"] = "0.5"
+        return env
+
+    with case_setup_dap.test_file("_debugger_case_deadlock_thread_variables.py", get_environ=get_environ) as writer:
+        json_facade = JsonFacade(writer)
+        json_facade.write_launch()
+        json_facade.write_set_breakpoints(writer.get_line_index_with_content("Break here 1"))
+
+        json_facade.write_make_initial_run()
+        json_hit = json_facade.wait_for_thread_stopped()
+
+        # Expanding "processor" evaluates its "read_consistency_interval" property, which blocks on
+        # the (suspended) EchoThread. If threads aren't resumed, this will deadlock.
+        processor_var = json_facade.get_local_var(json_hit.frame_id, "processor")
+        name_to_var = json_facade.get_name_to_var(processor_var.variablesReference)
+        assert "read_consistency_interval" in name_to_var
+        assert name_to_var["read_consistency_interval"].value == "42"
+
+        json_facade.write_continue()
+
+        writer.finished_ok = True
+
+
 def test_debugger_case_breakpoint_on_unblock_thread_eval(case_setup_dap):
     from _pydevd_bundle._debug_adapter.pydevd_schema import EvaluateResponse
 
@@ -6785,6 +6927,30 @@ print('TEST SUCEEDED')
             assert filename == str(original_file)
         else:
             assert filename == str(symlinked_file)
+        json_facade.write_continue()
+        writer.finished_ok = True
+
+
+def test_breakpoint_in_zip_like_directory(case_setup_dap, tmpdir):
+    # See: https://github.com/microsoft/debugpy/issues/1964
+    target = tmpdir.mkdir("archive.zip_").mkdir("files").join("script.py")
+    target.write(
+        """
+print('p1')  # Break here
+print('TEST SUCEEDED')
+"""
+    )
+
+    with case_setup_dap.test_file(str(target)) as writer:
+        json_facade = JsonFacade(writer)
+
+        json_facade.write_launch(justMyCode=True)
+        bp_line = writer.get_line_index_with_content("Break here")
+        json_facade.write_set_breakpoints(bp_line, filename=str(target))
+        json_facade.write_make_initial_run()
+
+        json_hit = json_facade.wait_for_thread_stopped(line=bp_line)
+        assert json_hit.stack_trace_response.body.stackFrames[0]["source"]["path"] == str(target)
         json_facade.write_continue()
         writer.finished_ok = True
 

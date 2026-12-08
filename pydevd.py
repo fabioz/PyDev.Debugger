@@ -99,7 +99,7 @@ from _pydevd_bundle.pydevd_defaults import PydevdCustomization  # Note: import a
 from _pydevd_bundle.pydevd_custom_frames import CustomFramesContainer, custom_frames_container_init
 from _pydevd_bundle.pydevd_dont_trace_files import DONT_TRACE, PYDEV_FILE, LIB_FILE, DONT_TRACE_DIRS
 from _pydevd_bundle.pydevd_extension_api import DebuggerEventHandler
-from _pydevd_bundle.pydevd_frame_utils import add_exception_to_frame, remove_exception_from_frame, short_stack
+from _pydevd_bundle.pydevd_frame_utils import exception_on_frame, short_stack
 from _pydevd_bundle.pydevd_net_command_factory_xml import NetCommandFactory
 from _pydevd_bundle.pydevd_trace_dispatch import (
     trace_dispatch as _trace_dispatch,
@@ -256,6 +256,7 @@ TIMEOUT_FAST = 1.0 / 50
 # PyDBCommandThread
 # =======================================================================================================================
 class PyDBCommandThread(PyDBDaemonThread):
+
     def __init__(self, py_db):
         PyDBDaemonThread.__init__(self, py_db)
         self._py_db_command_thread_event = py_db._py_db_command_thread_event
@@ -300,6 +301,7 @@ class PyDBCommandThread(PyDBDaemonThread):
 # Non-daemon thread: guarantees that all data is written even if program is finished
 # =======================================================================================================================
 class CheckAliveThread(PyDBDaemonThread):
+
     def __init__(self, py_db):
         PyDBDaemonThread.__init__(self, py_db)
         self.name = "pydevd.CheckAliveThread"
@@ -374,6 +376,7 @@ class AbstractSingleNotificationBehavior(object):
         "_suspended_thread_id_to_thread",
         "_pause_requested",
         "_py_db",
+        "_on_resumed_callbacks",
     ]
 
     NOTIFY_OF_PAUSE_TIMEOUT = 0.5
@@ -387,6 +390,42 @@ class AbstractSingleNotificationBehavior(object):
         self._lock = thread.allocate_lock()
         self._suspended_thread_id_to_thread = {}
         self._pause_requested = False
+        self._on_resumed_callbacks = []
+
+    def add_on_resumed_callback(self, callback):
+        """
+        Calls `callback` when the last suspend notification is followed by a resume notification.
+
+        If no suspend notification is waiting for a resume (e.g.: a continue was requested after the
+        last stop was already notified as resumed), no resume notification will come, so, it's called
+        right away.
+        """
+        with self._lock:
+            if self._last_resume_notification_time < self._last_suspend_notification_time:
+                self._on_resumed_callbacks.append(callback)
+                return
+        pydev_log.info("Resume already notified: calling on resumed callback right away.")
+        callback()
+
+    def _notify_resumed(self, thread_id):
+        # Must be called with self._lock held.
+        self._last_resume_notification_time = self._last_suspend_notification_time
+        self.send_resume_notification(thread_id)
+        callbacks = self._on_resumed_callbacks
+        self._on_resumed_callbacks = []
+        for callback in callbacks:
+            callback()
+
+    def _notify_suspended(self, thread_id, thread, stop_reason, suspend_time):
+        # Must be called with self._lock held.
+        if self._on_resumed_callbacks:
+            # A resume of the previous stop was requested, but another thread reached a new
+            # stop before any suspended thread left its wait loop (so, the resume was never
+            # notified). Notify it now, otherwise the pending callbacks are never called.
+            pydev_log.info("Sending pending resume notification before new suspend notification.")
+            self._notify_resumed(thread_id)
+        self._last_suspend_notification_time = suspend_time
+        self.send_suspend_notification(thread_id, thread, stop_reason)
 
     def send_suspend_notification(self, thread_id, thread, stop_reason):
         raise AssertionError("abstract: subclasses must override.")
@@ -414,11 +453,10 @@ class AbstractSingleNotificationBehavior(object):
         with self._lock:
             if self._suspended_thread_id_to_thread:
                 if global_suspend_time > self._last_suspend_notification_time:
-                    self._last_suspend_notification_time = global_suspend_time
                     # Notify about any thread which is currently suspended.
                     pydev_log.info("Sending suspend notification after timeout.")
                     thread_id, thread = next(iter(self._suspended_thread_id_to_thread.items()))
-                    self.send_suspend_notification(thread_id, thread, CMD_THREAD_SUSPEND)
+                    self._notify_suspended(thread_id, thread, CMD_THREAD_SUSPEND, global_suspend_time)
 
     def on_thread_suspend(self, thread_id, thread, stop_reason):
         with self._lock:
@@ -434,8 +472,7 @@ class AbstractSingleNotificationBehavior(object):
             if stop_reason != CMD_THREAD_SUSPEND or pause_requested:
                 if self._suspend_time_request > self._last_suspend_notification_time:
                     pydev_log.info("Sending suspend notification.")
-                    self._last_suspend_notification_time = self._suspend_time_request
-                    self.send_suspend_notification(thread_id, thread, stop_reason)
+                    self._notify_suspended(thread_id, thread, stop_reason, self._suspend_time_request)
                 else:
                     pydev_log.info(
                         "Suspend not sent (it was already sent). Last suspend % <= Last resume %s",
@@ -453,8 +490,7 @@ class AbstractSingleNotificationBehavior(object):
             self._suspended_thread_id_to_thread.pop(thread_id)
             if self._last_resume_notification_time < self._last_suspend_notification_time:
                 pydev_log.info("Sending resume notification.")
-                self._last_resume_notification_time = self._last_suspend_notification_time
-                self.send_resume_notification(thread_id)
+                self._notify_resumed(thread_id)
             else:
                 pydev_log.info(
                     "Resume not sent (it was already sent). Last resume %s >= Last suspend %s",
@@ -472,31 +508,18 @@ class AbstractSingleNotificationBehavior(object):
 
 
 class ThreadsSuspendedSingleNotification(AbstractSingleNotificationBehavior):
-    __slots__ = AbstractSingleNotificationBehavior.__slots__ + ["multi_threads_single_notification", "_callbacks", "_callbacks_lock"]
+    __slots__ = AbstractSingleNotificationBehavior.__slots__ + ["multi_threads_single_notification"]
 
     def __init__(self, py_db):
         AbstractSingleNotificationBehavior.__init__(self, py_db)
         # If True, pydevd will send a single notification when all threads are suspended/resumed.
         self.multi_threads_single_notification = False
-        self._callbacks_lock = threading.Lock()
-        self._callbacks = []
-
-    def add_on_resumed_callback(self, callback):
-        with self._callbacks_lock:
-            self._callbacks.append(callback)
 
     @overrides(AbstractSingleNotificationBehavior.send_resume_notification)
     def send_resume_notification(self, thread_id):
         py_db = self._py_db()
         if py_db is not None:
             py_db.writer.add_command(py_db.cmd_factory.make_thread_resume_single_notification(thread_id))
-
-            with self._callbacks_lock:
-                callbacks = self._callbacks
-                self._callbacks = []
-
-            for callback in callbacks:
-                callback()
 
     @overrides(AbstractSingleNotificationBehavior.send_suspend_notification)
     def send_suspend_notification(self, thread_id, thread, stop_reason):
@@ -734,6 +757,7 @@ class PyDB(object):
         # in the namespace (and thus can't be relied upon unless the reference was previously
         # saved).
         if IS_IRONPYTHON:
+
             # A partial() cannot be used in IronPython for sys.settrace.
             def new_trace_dispatch(frame, event, arg):
                 return _trace_dispatch(self, frame, event, arg)
@@ -771,6 +795,7 @@ class PyDB(object):
         self._exclude_by_filter_cache = {}
         self._apply_filter_cache = {}
         self._ignore_system_exit_codes = set()
+        self._break_on_system_exit = None  # None = default behavior, tuple = (codes_set, ranges_list)
 
         # DAP related
         self._dap_messages_listeners = []
@@ -923,11 +948,45 @@ class PyDB(object):
         assert isinstance(ignore_system_exit_codes, (list, tuple, set))
         self._ignore_system_exit_codes = set(ignore_system_exit_codes)
 
+    def set_break_on_system_exit(self, codes, ranges):
+        """Set explicit list of SystemExit codes to break on.
+
+        :param set codes:
+            Set of specific exit codes (ints, None) to break on.
+        :param list ranges:
+            List of (from_code, to_code) tuples (inclusive) to break on.
+        """
+        self._break_on_system_exit = (codes, ranges)
+        self._ignore_system_exit_codes = set()  # Clear legacy state to prevent conflicts
+
     def ignore_system_exit_code(self, system_exit_exc):
-        if hasattr(system_exit_exc, "code"):
-            return system_exit_exc.code in self._ignore_system_exit_codes
-        else:
-            return system_exit_exc in self._ignore_system_exit_codes
+        """Determine whether to ignore (not break on) a SystemExit exception.
+
+        Returns True to ignore (skip the break), False to break.
+
+        When ``_break_on_system_exit`` is set, the semantics are inverted:
+        the configuration specifies which codes TO BREAK ON, and this method
+        returns False (don't ignore) if the code matches.  Non-int, non-None
+        codes (e.g. strings passed to ``sys.exit("error")``) are treated as
+        "always break" to avoid silently suppressing unexpected exits.
+        """
+        code = system_exit_exc.code if hasattr(system_exit_exc, "code") else system_exit_exc
+
+        if self._break_on_system_exit is not None:
+            codes_set, ranges_list = self._break_on_system_exit
+            if code in codes_set:
+                return False
+            if isinstance(code, int):
+                for range_from, range_to in ranges_list:
+                    if range_from <= code <= range_to:
+                        return False
+                return True
+            if code is None:
+                return True
+            # Non-int, non-None codes (e.g. strings): always break.
+            return False
+
+        return code in self._ignore_system_exit_codes
 
     def block_until_configuration_done(self, cancel=None):
         if cancel is None:
@@ -1013,7 +1072,7 @@ class PyDB(object):
                 abs_path = abs_path[0:i]
                 i = max(abs_path.rfind("/"), abs_path.rfind("\\"))
                 if i:
-                    dirname = abs_path[i + 1 :]
+                    dirname = abs_path[i + 1:]
                     # At this point, something as:
                     # "my_path\_pydev_runfiles\__init__.py"
                     # is now  "_pydev_runfiles".
@@ -1542,6 +1601,7 @@ class PyDB(object):
         self._dap_messages_listeners.append(listener)
 
     class _WaitForConnectionThread(PyDBDaemonThread):
+
         def __init__(self, py_db):
             PyDBDaemonThread.__init__(self, py_db)
             self._server_socket = None
@@ -1595,7 +1655,7 @@ class PyDB(object):
         """returns internal command queue for a given thread.
         if new queue is created, notify the RDB about it"""
         if thread_id.startswith("__frame__"):
-            thread_id = thread_id[thread_id.rfind("|") + 1 :]
+            thread_id = thread_id[thread_id.rfind("|") + 1:]
         return self._cmd_queue[thread_id], self._thread_events[thread_id]
 
     def post_method_as_internal_command(self, thread_id, method, *args, **kwargs):
@@ -1772,7 +1832,7 @@ class PyDB(object):
                     # (so, clear the cache related to that).
                     self._running_thread_ids = {}
 
-    def process_internal_commands(self, process_thread_ids: Optional[tuple] = None):
+    def process_internal_commands(self, process_thread_ids: Optional[tuple]=None):
         """
         This function processes internal commands.
         """
@@ -1873,6 +1933,31 @@ class PyDB(object):
                 except:
                     pydev_log.exception("Error processing internal command.")
 
+    def has_breakpoint_id_collision(self, breakpoint_id):
+        """
+        Whether another breakpoint resolves to the same line as the given one.
+
+        consolidate_breakpoints() keeps a single breakpoint per resolved line, so when
+        several collapse onto one line the survivor's id does not describe what was hit.
+        """
+        # Iterated over snapshots: these maps are mutated in place when breakpoints
+        # change, and this runs on the thread being suspended, not on the reader.
+        for file_to_id_to_breakpoint in (self.file_to_id_to_line_breakpoint, self.file_to_id_to_plugin_breakpoint):
+            for id_to_breakpoint in list(file_to_id_to_breakpoint.values()):
+                pybreakpoint = id_to_breakpoint.get(breakpoint_id)
+                if pybreakpoint is None:
+                    continue
+
+                found = 0
+                for other in list(id_to_breakpoint.values()):
+                    if other.line == pybreakpoint.line:
+                        found += 1
+                        if found > 1:
+                            return True
+                return False
+
+        return False
+
     def consolidate_breakpoints(self, canonical_normalized_filename, id_to_breakpoint, file_to_line_to_breakpoints):
         break_dict = {}
         for _breakpoint_id, pybreakpoint in id_to_breakpoint.items():
@@ -1931,10 +2016,10 @@ class PyDB(object):
         self,
         thread,
         stop_reason: int,
-        suspend_other_threads: bool = False,
+        suspend_other_threads: bool=False,
         is_pause=False,
-        original_step_cmd: int = -1,
-        suspend_requested: bool = False,
+        original_step_cmd: int=-1,
+        suspend_requested: bool=False,
     ):
         """
         :param thread:
@@ -2266,6 +2351,9 @@ class PyDB(object):
 
         finally:
             info.is_in_wait_loop = False
+            # Scoped to one suspension: set just before the thread waits, cleared here
+            # so a later stop on this thread cannot inherit stale ids.
+            info.hit_breakpoint_ids = None
             info.update_stepping_info()
 
         self.cancel_async_evaluation(get_current_thread_id(thread), str(id(frame)))
@@ -2375,18 +2463,67 @@ class PyDB(object):
     def do_stop_on_unhandled_exception(self, thread, frame, frames_byid, arg):
         pydev_log.debug("We are stopping in unhandled exception.")
         try:
-            add_exception_to_frame(frame, arg)
-            self.send_caught_exception_stack(thread, arg, id(frame))
-            try:
-                self.set_suspend(thread, CMD_ADD_EXCEPTION_BREAK)
-                self.do_wait_suspend(thread, frame, "exception", arg, EXCEPTION_TYPE_UNHANDLED)
-            except:
-                self.send_caught_exception_stack_proceeded(thread)
+            with exception_on_frame(frame, arg):
+                self.send_caught_exception_stack(thread, arg, id(frame))
+                try:
+                    self.set_suspend(thread, CMD_ADD_EXCEPTION_BREAK)
+                    self.do_wait_suspend(thread, frame, "exception", arg, EXCEPTION_TYPE_UNHANDLED)
+                except:
+                    self.send_caught_exception_stack_proceeded(thread)
         except:
             pydev_log.exception("We've got an error while stopping in unhandled exception: %s.", arg[0])
         finally:
-            remove_exception_from_frame(frame)
             frame = None
+
+    def trigger_exception_handler(self, excinfo, as_uncaught=True):
+        """
+        Triggers post-mortem debugging as if handling an uncaught exception.
+
+        If as_uncaught is True (default), applies the client's uncaught-exception breakpoint
+        filters (no-op if they exclude this exception); if False, stops directly on the deepest
+        non-internal frame of the traceback (no-op if there is none). The traceback has already
+        been unwound, so stepping from the stop behaves like pdb.post_mortem.
+
+        :param excinfo: A tuple of (exc_type, exc_value, exc_traceback).
+        """
+        if not as_uncaught:
+            tb = excinfo[2]
+
+            # Innermost frame that isn't debugger-internal.
+            user_frame = None
+            while tb is not None:
+                if self.get_file_type(tb.tb_frame) != self.PYDEV_FILE:
+                    user_frame = tb.tb_frame
+                tb = tb.tb_next
+
+            if user_frame is None:
+                pydev_log.warn("trigger_exception_handler: no user frame found in traceback")
+                return
+
+        thread = threading.current_thread()
+        additional_info = self.set_additional_thread_info(thread)
+
+        # PEP 669 protects stops made from inside a monitoring callback against
+        # re-entrancy; a stop from normal user code gets no such protection, so
+        # suspend this thread's tracing until we resume. Side effect: breakpoints
+        # hit by code evaluated in the debug console during this stop won't
+        # trigger on this thread.
+        saved_sys_monitoring_trace = False
+        try:
+            if PYDEVD_USE_SYS_MONITORING:
+                saved_sys_monitoring_trace = pydevd_sys_monitoring.suspend_current_thread_tracing()
+            additional_info.is_tracing += 1
+            try:
+                if as_uncaught:
+                    stop_on_unhandled_exception(self, thread, additional_info, excinfo)
+                else:
+                    # frames_byid is unused; excinfo's traceback keeps the frames alive.
+                    self.do_stop_on_unhandled_exception(thread, user_frame, None, excinfo)
+            finally:
+                additional_info.is_tracing -= 1
+        finally:
+            if saved_sys_monitoring_trace:
+                pydevd_sys_monitoring.resume_current_thread_tracing()
 
     def set_trace_for_frame_and_parents(self, thread_ident: Optional[int], frame, **kwargs):
         disable = kwargs.pop("disable", False)
@@ -2749,6 +2886,7 @@ class PyDB(object):
 
 
 class IDAPMessagesListener(object):
+
     def before_send(self, message_as_dict):
         """
         Called just before a message is sent to the IDE.
@@ -3243,6 +3381,7 @@ def stoptrace():
 
 
 class Dispatcher(object):
+
     def __init__(self):
         self.port = None
 
@@ -3262,6 +3401,7 @@ class Dispatcher(object):
 
 
 class DispatchReader(ReaderThread):
+
     def __init__(self, dispatcher):
         self.dispatcher = dispatcher
 
@@ -3464,7 +3604,6 @@ def _internal_patch_stdin(py_db=None, sys=None, getpass_mod=None):
                 sys.stdin = curr_stdin
 
     getpass_mod.getpass = getpass
-
 
 # Dispatch on_debugger_modules_loaded here, after all primary py_db modules are loaded
 
