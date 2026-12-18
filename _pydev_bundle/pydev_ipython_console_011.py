@@ -40,6 +40,13 @@ default_pydev_banner_parts = default_banner_parts
 
 default_pydev_banner = "".join(default_pydev_banner_parts)
 
+# IPython 9 renamed themes to lowercase and rejects "NoColor".
+# Older releases still expect the capitalized name.
+if getattr(IPythonRelease, "_version_major", 0) >= 9:
+    _pydev_console_colors = "nocolor"
+else:
+    _pydev_console_colors = "NoColor"
+
 
 def show_in_pager(self, strng, *args, **kwargs):
     """Run a string through pager"""
@@ -136,7 +143,7 @@ class PyDevTerminalInteractiveShell(TerminalInteractiveShell):
     # autoindent has no meaning in PyDev (PyDev always handles that on the Java side),
     # and attempting to enable it will print a warning in the absence of readline.
     autoindent = CBool(False)
-    # Force console to not give warning about color scheme choice and default to NoColor.
+    # Force console to not give warning about color scheme choice and default to no colors.
     # TODO It would be nice to enable colors in PyDev but:
     # - The PyDev Console (Eclipse Console) does not support the full range of colors, so the
     #   effect isn't as nice anyway at the command line
@@ -144,7 +151,7 @@ class PyDevTerminalInteractiveShell(TerminalInteractiveShell):
     #   any settings the user has (such as if a dark theme is in use, then Linux is probably
     #   a better theme).
     colors_force = CBool(True)
-    colors = Unicode("NoColor")
+    colors = Unicode(_pydev_console_colors)
     # Since IPython 5 the terminal interface is not compatible with Emacs `inferior-shell` and
     # the `simple_prompt` flag is needed
     simple_prompt = CBool(True)

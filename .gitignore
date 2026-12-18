@@ -3,6 +3,7 @@ __pycache__/
 *.py[cod]
 *.class
 _pydevd_bundle/*.so
+_pydevd_sys_monitoring/*.so
 # Distribution / packaging
 .Python
 env/

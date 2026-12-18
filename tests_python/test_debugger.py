@@ -3002,6 +3002,7 @@ def _attach_to_writer_pid(writer):
 
 
 @pytest.mark.skipif(not IS_CPYTHON or IS_MAC or not SUPPORT_ATTACH_TO_PID, reason="CPython only test (brittle on Mac).")
+@pytest.mark.skipif(not ATTACH_DEBUGGER_AVAILABLE, reason="gdb/lldb is required to attach on Linux.")
 @pytest.mark.parametrize("reattach", [True, False])
 def test_attach_to_pid_no_threads(case_setup_remote, reattach):
     with case_setup_remote.test_file("_debugger_case_attach_to_pid_simple.py", wait_for_port=False) as writer:
@@ -3048,6 +3049,7 @@ def test_attach_to_pid_no_threads(case_setup_remote, reattach):
 @pytest.mark.skipif(
     not IS_CPYTHON or IS_MAC or not SUPPORT_ATTACH_TO_PID or IS_PY312_OR_GREATER, reason="CPython only test (brittle on Mac)."
 )
+@pytest.mark.skipif(not ATTACH_DEBUGGER_AVAILABLE, reason="gdb/lldb is required to attach on Linux.")
 def test_attach_to_pid_halted(case_setup_remote):
     with case_setup_remote.test_file("_debugger_case_attach_to_pid_multiple_threads.py", wait_for_port=False) as writer:
         time.sleep(1)  # Give it some time to initialize and get to the proper halting condition

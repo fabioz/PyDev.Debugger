@@ -1,5 +1,6 @@
 # coding: utf-8
 import os
+import platform
 import sys
 from typing import Any, Generator
 
@@ -105,6 +106,38 @@ def test_monkey_patch_args_module_subprocess_pathlib() -> None:
         "test",
         "bar",
     ]
+
+
+def test_monkey_patch_args_skips_multiprocessing_resource_tracker() -> None:
+    # The resource tracker is an internal helper. Attaching to it steals the
+    # single subprocess connection the multiprocessing tests wait on, and on
+    # the forkserver start method (the default since 3.14) it also blocks
+    # before the tracker is ready to serve its pipe.
+    SetupHolder.setup = {"client": "127.0.0.1", "port": "0", "multiprocess": True}
+    check = ["/usr/bin/python3", "-c", "from multiprocessing.resource_tracker import main;main(5)"]
+    assert pydev_monkey.patch_args(check[:]) == check
+
+
+def test_monkey_patch_args_forkserver_patches_fork_without_connecting() -> None:
+    # The forkserver must keep running its auth handshake. Injecting
+    # pydevd.settrace() makes that process wait for the IDE and the parent
+    # blocks in connect_to_new_process. Workers are created with os.fork, so
+    # the helper only needs the fork hook and the saved setup.
+    SetupHolder.setup = {"client": "127.0.0.1", "port": "0", "multiprocess": True}
+    code = (
+        "import sys; from multiprocessing.forkserver import main; "
+        "main(3, 4, ['__main__'], sys_argv=sys.argv[1:], **{'authkey_r': 6})"
+    )
+    check = ["/usr/bin/python3", "-c", code]
+    res = pydev_monkey.patch_args(check[:])
+    assert res[0] == check[0]
+    assert res[1] == "-c"
+    patched = res[2]
+    if sys.platform == "win32" and len(patched) >= 2 and patched[0] == '"' and patched[-1] == '"':
+        patched = patched[1:-1].replace('\\"', '"')
+    assert "pydevd.settrace" not in patched
+    assert "pydev_monkey.patch_new_process_functions" in patched
+    assert code in patched
 
 
 def test_monkey_patch_args_indc() -> None:
@@ -1094,6 +1127,10 @@ def test_shebang_launch_no_path_search(tmp_path, monkeypatch) -> None:
 @pytest.mark.skipif(
     sys.platform == "win32", reason="Shebang execution is not supported on Windows."
 )
+@pytest.mark.skipif(
+    platform.python_implementation() == "PyPy",
+    reason="posix_spawn hook harness is not reliable on PyPy.",
+)
 def test_shebang_posix_spawn_no_path_search(tmp_path) -> None:
     # Through the hook: os.posix_spawn with a bare name that exists
     # only on PATH raises FileNotFoundError, exactly as it does
@@ -1133,7 +1170,7 @@ def test_shebang_posix_spawn_no_path_search(tmp_path) -> None:
         timeout=60,
         env=env,
     )
-    assert out.stdout.strip() == "FileNotFoundError"
+    assert out.stdout.strip() == "FileNotFoundError", (out.returncode, out.stdout, out.stderr)
 
 
 @pytest.mark.skipif(

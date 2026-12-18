@@ -145,6 +145,8 @@ class TestCPython(unittest.TestCase):
             "(source, filename, mode, flags, dont_inherit)",
             "(source, filename, mode, flags, dont_inherit, optimize, _feature_version=-1)",
             "(source, filename, mode, flags, dont_inherit, optimize, _feature_version)",
+            # Python 3.15 added an optional module argument.
+            "(source, filename, mode, flags, dont_inherit, optimize, module=None, _feature_version=-1)",
         )  # args
 
         t = self.assert_in("setattr", tip)
@@ -182,6 +184,8 @@ class TestCPython(unittest.TestCase):
                         "(source, filename, mode)",
                         "(source, filename, mode, type_comments=False, feature_version=None)",
                         "(source, filename, mode, type_comments=False, feature_version=None, optimize=-1)",
+                        # Python 3.15 added an optional module argument.
+                        "(source, filename, mode, type_comments=False, feature_version=None, optimize=-1, module=None)",
                     ],
                     tip,
                 )

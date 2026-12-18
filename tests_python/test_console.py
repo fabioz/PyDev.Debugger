@@ -173,6 +173,7 @@ def test_console_debugger_connected(console_setup):
                 [
                     [
                         '<var name="a" type="int" qualifier="%s" value="int: 10"' % (builtin_qualifier,),
+                        '<var name="a" type="int" qualifier="%s" value="int%%3A 10"' % (builtin_qualifier,),
                         '<var name="a" type="int"  value="int',  # jython
                     ],
                 ]

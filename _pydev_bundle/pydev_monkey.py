@@ -189,6 +189,55 @@ def _separate_future_imports(code):
         return "", code
 
 
+def _multiprocessing_helper_kind(code: str) -> str | None:
+    """
+    Internal multiprocessing processes launched with ``python -c``.
+
+    The resource tracker only watches leaked semaphores and shared memory.
+    The forkserver accepts authenticated fork requests and then os.fork()s
+    the real workers. Neither one is user code, and connecting either of
+    them to the IDE deadlocks the parent: the helper blocks in settrace
+    before it can finish its handshake, and the parent blocks in that
+    handshake. Workers still get a debugger because the forkserver process
+    installs the os.fork hook before it forks them.
+    """
+    if "multiprocessing.resource_tracker import main" in code:
+        return "resource_tracker"
+    if "multiprocessing.forkserver import main" in code:
+        return "forkserver"
+    return None
+
+
+def _get_forkserver_python_c_args(code, setup) -> bytes | str:
+    """
+    Prepare the forkserver so its os.fork() children attach, without
+    connecting the forkserver process itself.
+    """
+    setup = _get_setup_updated_with_protocol_and_ppid(setup)
+    setup_repr = setup if setup is None else sorted_dict_repr(setup)
+
+    code_is_bytes: bool = isinstance(code, bytes)
+    if code_is_bytes:
+        code = code.decode("utf-8")
+
+    # Keep the original -c program out of the % formatting: its repr can
+    # contain % (paths, dicts) and must be appended as-is.
+    prefix: str = (
+        "import sys; sys.path.insert(0, r'%s'); import pydevd; pydevd.config(%r, %r); "
+        "from pydevd import SetupHolder; from _pydev_bundle import pydev_monkey; "
+        "SetupHolder.setup = %s; pydev_monkey.patch_new_process_functions(); "
+    ) % (
+        pydev_src_dir,
+        pydevd_constants.get_protocol(),
+        PydevdCustomization.DEBUG_MODE,
+        setup_repr,
+    )
+    result: str = prefix + code
+    if code_is_bytes:
+        return result.encode("utf-8")
+    return result
+
+
 def _get_python_c_args(host, port, code, args, setup) -> bytes | str:
     setup = _get_setup_updated_with_protocol_and_ppid(setup)
 
@@ -507,15 +556,25 @@ def _get_env_path(env):
             env = adapted
         except Exception:
             return None
+    # Prefer an explicit PATH entry before os.get_exec_path. On Windows,
+    # get_exec_path ignores bytes keys and returns os.defpath, so a
+    # bytes-only mapping (or fork_exec's list of bytes "PATH=..." entries)
+    # would otherwise lose the child PATH.
+    for key in ("PATH", b"PATH"):
+        try:
+            value = env[key]
+        except Exception:
+            continue
+        if value is None:
+            continue
+        try:
+            return os.fsdecode(value)
+        except Exception:
+            continue
     try:
         return os.pathsep.join(os.get_exec_path(env))
     except (TypeError, ValueError):
-        # A mapping holding both str and bytes PATH keys is rejected by
-        # os.get_exec_path: fall back to the str entry, as before.
-        try:
-            return os.fsdecode(env["PATH"])
-        except Exception:
-            return os.defpath
+        return os.defpath
 
 
 _SAME_AS_ENV = object()
@@ -1113,13 +1172,24 @@ def patch_args(args, is_exec=False, cwd=None, env=None):
             return original_args
 
         if code_i != -1:
+            code_text = code.decode("utf-8") if isinstance(code, bytes) else code
+            helper_kind = _multiprocessing_helper_kind(code_text)
+            if helper_kind == "resource_tracker":
+                pydev_log.debug("Skipping debugger attach for the multiprocessing resource tracker.")
+                return original_args
+
             host, port = _get_host_port()
 
             if port is not None:
                 new_args = []
                 new_args.extend(unquoted_args[:code_i])
                 new_args.append(code_flag)
-                new_args.append(_get_python_c_args(host, port, code, unquoted_args, SetupHolder.setup))
+                if helper_kind == "forkserver":
+                    pydev_log.debug("Patching forkserver without connecting it to the IDE.")
+                    wrapped_code = _get_forkserver_python_c_args(code, SetupHolder.setup)
+                else:
+                    wrapped_code = _get_python_c_args(host, port, code, unquoted_args, SetupHolder.setup)
+                new_args.append(wrapped_code)
                 new_args.extend(unquoted_args[code_i_end:])
 
                 return quote_args(new_args)

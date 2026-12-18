@@ -115,7 +115,13 @@ class Test(unittest.TestCase):
                 if time.time() - initial > 2:
                     raise AssertionError("Did not get the return asked before the timeout.")
                 time.sleep(0.1)
+            # RequestInput returns before a= is assigned; wait for the namespace
+            # update (PyPy especially can lag here under load).
             frame_xml = server.getFrame()
-            self.assertTrue("RequestInput" in frame_xml, "Did not fid RequestInput in:\n%s" % (frame_xml,))
+            while "RequestInput" not in frame_xml:
+                if time.time() - initial > 5:
+                    self.assertTrue(False, "Did not fid RequestInput in:\n%s" % (frame_xml,))
+                time.sleep(0.1)
+                frame_xml = server.getFrame()
         finally:
             client_thread.shutdown()

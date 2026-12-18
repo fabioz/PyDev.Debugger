@@ -1,4 +1,5 @@
 import os
+import shutil
 import sys
 import platform
 
@@ -50,3 +51,16 @@ try:
     TEST_GEVENT = True
 except:
     pass
+
+
+def _attach_debugger_available():
+    # Linux attach injects code with gdb. lldb is used only when requested.
+    if not sys.platform.startswith("linux"):
+        return True
+    prefer_lldb = os.environ.get("PYDEVD_ATTACH_PREFER_LLDB", "").strip().lower() in ("1", "true", "yes")
+    if prefer_lldb and shutil.which("lldb"):
+        return True
+    return shutil.which("gdb") is not None
+
+
+ATTACH_DEBUGGER_AVAILABLE = _attach_debugger_available()

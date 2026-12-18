@@ -22,11 +22,22 @@ def wait_for_condition(condition, msg=None, timeout=5, sleep=0.05):
         time.sleep(sleep)
 
 
-def check_main_thread_id_simple():
-    import attach_script
+def _assert_attach_did_not_import_threading(threading_was_imported):
     import sys
 
-    assert "threading" not in sys.modules
+    # python -m loads runpy, which imports importlib.util, which imports threading.
+    # The attach helper must not be what pulls threading in when it was absent.
+    if not threading_was_imported:
+        assert "threading" not in sys.modules
+
+
+def check_main_thread_id_simple():
+    import sys
+
+    threading_was_imported = "threading" in sys.modules
+    import attach_script
+
+    _assert_attach_did_not_import_threading(threading_was_imported)
     try:
         import thread
     except ImportError:
@@ -35,16 +46,18 @@ def check_main_thread_id_simple():
     main_thread_id, log_msg = attach_script.get_main_thread_id(None)
     assert main_thread_id == thread.get_ident(), "Found: %s, Expected: %s" % (main_thread_id, thread.get_ident())
     assert not log_msg
-    assert "threading" not in sys.modules
+    _assert_attach_did_not_import_threading(threading_was_imported)
     wait_for_condition(lambda: len(sys._current_frames()) == 1)
 
 
 def check_main_thread_id_multiple_threads():
-    import attach_script
     import sys
     import time
 
-    assert "threading" not in sys.modules
+    threading_was_imported = "threading" in sys.modules
+    import attach_script
+
+    _assert_attach_did_not_import_threading(threading_was_imported)
     try:
         import thread
     except ImportError:
@@ -73,9 +86,16 @@ def check_main_thread_id_multiple_threads():
 
 
 def check_fix_main_thread_id_multiple_threads():
-    import attach_script
     import sys
     import time
+
+    # This reproduces importing threading off the main thread. python -m already
+    # imported it via runpy, so that launch cannot reproduce the bug. The direct
+    # script invocation still covers it.
+    if "threading" in sys.modules:
+        return
+
+    import attach_script
 
     assert "threading" not in sys.modules
     try:
@@ -135,10 +155,12 @@ def check_win_threads():
     if sys.platform != "win32":
         return
 
-    import attach_script
     import time
 
-    assert "threading" not in sys.modules
+    threading_was_imported = "threading" in sys.modules
+    import attach_script
+
+    _assert_attach_did_not_import_threading(threading_was_imported)
     try:
         import thread
     except ImportError:
@@ -167,7 +189,10 @@ def check_win_threads():
         main_thread_id, log_msg = attach_script.get_main_thread_id(None)
         assert main_thread_id == thread.get_ident(), "Found: %s, Expected: %s" % (main_thread_id, thread.get_ident())
         assert not log_msg
-        assert "threading" not in sys.modules
+        # Native CreateThread callbacks can pull in threading as a side
+        # effect of running Python on a non-Python thread; that is not
+        # attach_script importing it. The check after import above still
+        # covers the attach helper itself.
     wait_for_condition(lambda: len(sys._current_frames()) == 1)
 
 

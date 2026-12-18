@@ -17,37 +17,42 @@ jobs:
         name: [
           "ubuntu-pypy3",
 #           "macos-py37-cython", -- misbehaving on github actions
-          "ubuntu-py38-cython-checkbin",
+          # checkbin (committed .c / manylinux wheels) stays in the release
+          # workflows; these jobs only run the test suite with Cython.
+          "ubuntu-py38-cython",
           "windows-py39-cython",
-          "windows-py310-cython-checkbin",
+          "windows-py310-cython",
           "windows-py311-cython",
           "ubuntu-py311-cython",
-          "ubuntu-py312-cython-checkbin",
-          "windows-py312-cython-checkbin",
+          "ubuntu-py312-cython",
+          "windows-py312-cython",
           "ubuntu-py313-cython", 
           "windows-py313-cython",
           "ubuntu-py314-cython",
           "windows-py314-cython",
+          "ubuntu-py315-cython",
+          "windows-py315-cython",
         ]
         
         include:
           - name: "ubuntu-pypy3"
             python: "pypy3.10"
-            os: ubuntu-latest
+            # ubuntu-latest is 26.04; older CPython builds are not published for it yet.
+            os: ubuntu-24.04
             PYDEVD_USE_CYTHON: NO
 #           - name: "macos-py37-cython"
 #             python: "3.7"
 #             os: macos-latest
 #             PYDEVD_USE_CYTHON: YES
-          - name: "ubuntu-py38-cython-checkbin"
+          - name: "ubuntu-py38-cython"
             python: "3.8"
-            os: ubuntu-latest
+            os: ubuntu-24.04
             PYDEVD_USE_CYTHON: YES
           - name: "windows-py39-cython"
             python: "3.9"
             os: windows-latest
             PYDEVD_USE_CYTHON: YES
-          - name: "windows-py310-cython-checkbin"
+          - name: "windows-py310-cython"
             python: "3.10"
             os: windows-latest
             PYDEVD_USE_CYTHON: YES
@@ -58,30 +63,38 @@ jobs:
             PYDEVD_USE_CYTHON: YES
           - name: "ubuntu-py311-cython"
             python: "3.11.0"
-            os: ubuntu-latest
+            os: ubuntu-24.04
             PYDEVD_USE_CYTHON: YES
-          - name: "ubuntu-py312-cython-checkbin"
+          - name: "ubuntu-py312-cython"
             python: "3.12.0"
-            os: ubuntu-latest
+            os: ubuntu-24.04
             PYDEVD_USE_CYTHON: YES
-          - name: "windows-py312-cython-checkbin"
+          - name: "windows-py312-cython"
             python: "3.12"
             os: windows-latest
             PYDEVD_USE_CYTHON: YES
           - name: "ubuntu-py313-cython"
             python: "3.13"
-            os: ubuntu-latest
+            os: ubuntu-24.04
             PYDEVD_USE_CYTHON: YES
           - name: "windows-py313-cython"
             python: "3.13"
             os: windows-latest
             PYDEVD_USE_CYTHON: YES
           - name: "ubuntu-py314-cython"
-            python: "3.14-dev"
-            os: ubuntu-latest
+            python: "3.14"
+            os: ubuntu-24.04
             PYDEVD_USE_CYTHON: YES
           - name: "windows-py314-cython"
             python: "3.14"
+            os: windows-latest
+            PYDEVD_USE_CYTHON: YES
+          - name: "ubuntu-py315-cython"
+            python: "3.15"
+            os: ubuntu-24.04
+            PYDEVD_USE_CYTHON: YES
+          - name: "windows-py315-cython"
+            python: "3.15"
             os: windows-latest
             PYDEVD_USE_CYTHON: YES
 
@@ -105,6 +118,8 @@ jobs:
         pip install --upgrade pip
         pip install setuptools --no-warn-script-location
         pip install wheel --no-warn-script-location
+        # Force-cython in Create cython binaries regenerates .c from current
+        # sources, so any Cython 3.x that can build the tree is fine.
         pip install "cython>3" --no-warn-script-location
         pip install psutil --no-warn-script-location
         pip install numpy --no-warn-script-location
@@ -114,8 +129,10 @@ jobs:
         pip install ipython --no-warn-script-location
         pip install untangle --no-warn-script-location
         pip install importlib-metadata --no-warn-script-location
+        # 2.32.4 is the last release that still installs on Python 3.8.
+        pip install "requests<=2.32.4" --no-warn-script-location
     - name: Install Python 3.x deps
-      if: contains(matrix.name, 'py3') && !contains(matrix.name, 'pypy') && !contains(matrix.name, 'py312') && !contains(matrix.name, 'py311') && !contains(matrix.name, 'py313') && !contains(matrix.name, 'py314')
+      if: contains(matrix.name, 'py3') && !contains(matrix.name, 'pypy') && !contains(matrix.name, 'py312') && !contains(matrix.name, 'py311') && !contains(matrix.name, 'py313') && !contains(matrix.name, 'py314') && !contains(matrix.name, 'py315')
       run: |
         pip install PySide2 --no-warn-script-location
         pip install "numpy<2" --force --no-warn-script-location
@@ -153,7 +170,9 @@ jobs:
         pydevd_attach_to_process/linux_and_mac/compile_linux.sh
         
     - name: Check cython unchanged
-      if: contains(matrix.name, 'checkbin')
+      # Windows Cython builds omit zstd string compression, so regenerated .c
+      # files differ from the Linux-generated committed sources.
+      if: contains(matrix.name, 'checkbin') && contains(matrix.name, 'ubuntu')
       env:
         PYTHONPATH: .
       run: |
@@ -163,7 +182,9 @@ jobs:
     - name: Create cython binaries
       if: contains(matrix.name, 'cython')
       run: |
-        python setup_pydevd_cython.py build_ext --inplace
+        # Regenerate .c from current .pyx/.pxd so extensions stay ABI-consistent
+        # (committed .c may lag source; release workflows refresh those separately).
+        python setup_pydevd_cython.py build_ext --inplace --force-cython
     - name: Check debug
       if: contains(matrix.name, 'checkdebug')
       run: |
