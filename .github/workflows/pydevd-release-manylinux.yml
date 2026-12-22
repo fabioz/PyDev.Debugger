@@ -24,11 +24,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # Used to host cibuildwheel
+      # cibuildwheel 3+ requires host Python 3.11 or newer
       - uses: actions/setup-python@v3
+        with:
+          python-version: "3.12"
 
       - name: Install cibuildwheel
-        run: python -m pip install cibuildwheel==2.21.2
+        run: python -m pip install cibuildwheel==4.4.0
         
       - name: Remove .so files (will be rebuilt)
         run: rm pydevd_attach_to_process/*.so
@@ -36,7 +38,10 @@ jobs:
       - name: Build wheels
         run: python -m cibuildwheel --output-dir wheelhouse
         env:
-          CIBW_SKIP: pp* cp36-* cp37-*
+          # cibuildwheel 4.x no longer builds CPython < 3.9, and PyPy is not in
+          # the default enable set. Skip remaining CPython < 3.11 builds and
+          # unpublished free-threaded 3.14/3.15 wheels.
+          CIBW_SKIP: cp39-* cp310-* cp3??t-*
           CIBW_BUILD_VERBOSITY: 1
           CIBW_ARCHS: ${{ matrix.arch }}
 
