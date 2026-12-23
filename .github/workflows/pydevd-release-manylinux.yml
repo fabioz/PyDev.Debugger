@@ -44,6 +44,9 @@ jobs:
           CIBW_SKIP: cp38-* cp39-* cp310-* cp3??t-*
           CIBW_BUILD_VERBOSITY: 1
           CIBW_ARCHS: ${{ matrix.arch }}
+          # cibuildwheel 3+ defaults to manylinux_2_28; keep the glibc 2.17 baseline of previous releases.
+          CIBW_MANYLINUX_X86_64_IMAGE: manylinux2014
+          CIBW_MANYLINUX_AARCH64_IMAGE: manylinux2014
 
       - uses: actions/upload-artifact@v4
         with:

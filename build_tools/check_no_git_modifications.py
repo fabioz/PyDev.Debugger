@@ -1,4 +1,8 @@
+import re
+import subprocess
 import sys
+import zlib
+from codecs import escape_decode
 
 expected_differences = set(
     line.strip()
@@ -58,9 +62,38 @@ expected_differences = set(
 )
 
 
-def main():
-    import subprocess
+# The block Cython writes in the .c files to embed the zlib-compressed module strings.
+zlib_block = re.compile(
+    r"^(?P<header>.*/\* compression: zlib \(\d+ bytes\) \*/)\n"
+    r'(?P<data>static const char cstring\[\] = "(?P<literal>.*)";)\n'
+    r"(?P<call>.*__Pyx_DecompressString\(cstring, \d+, 1\);)$",
+    re.MULTILINE,
+)
 
+
+def decompress_zlib_block(match):
+    # Long literals are split with "" (which must be removed before unescaping).
+    return zlib.decompress(escape_decode(match.group("literal").replace('""', "").encode("ascii"))[0])
+
+
+def equivalent_zlib_diff_lines(old_source, new_source):
+    """
+    Provides the diff lines which only differ because the same strings were compressed differently
+    (CPython 3.14+ on Windows uses zlib-ng, whose output doesn't match the one from zlib).
+    """
+    old_blocks = list(zlib_block.finditer(old_source))
+    new_blocks = list(zlib_block.finditer(new_source))
+    lines = set()
+    if len(old_blocks) == len(new_blocks):
+        for old, new in zip(old_blocks, new_blocks):
+            if decompress_zlib_block(old) == decompress_zlib_block(new):
+                for group in ("header", "data", "call"):
+                    lines.add(("-" + old.group(group)).strip())
+                    lines.add(("+" + new.group(group)).strip())
+    return lines
+
+
+def main():
     process = subprocess.Popen("git status --porcelain".split(), stderr=subprocess.STDOUT, stdout=subprocess.PIPE)
     output, _ = process.communicate()
     if output:
@@ -78,10 +111,18 @@ def main():
         found_unexpected = True
         if files:
             found_unexpected = False
+            allowed_differences = set(expected_differences)
+            for filename in files:
+                if filename.endswith(".c"):
+                    old_source = subprocess.check_output(["git", "show", "HEAD:%s" % (filename,)]).decode("utf-8")
+                    with open(filename, encoding="utf-8") as stream:
+                        new_source = stream.read()
+                    allowed_differences.update(equivalent_zlib_diff_lines(old_source.replace("\r\n", "\n"), new_source))
+
             output = subprocess.check_output("git diff".split())
             for line in output.decode("utf-8").splitlines():
                 if line.startswith("+") or line.startswith("-"):
-                    if line.strip() not in expected_differences:
+                    if line.strip() not in allowed_differences:
                         print("Found unexpected: %r" % (line,))
                         found_unexpected = True
 
