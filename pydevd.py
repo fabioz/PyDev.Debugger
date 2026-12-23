@@ -6,9 +6,12 @@ This module starts the debugger.
 
 import sys  # @NoMove
 
+# Releases are only published for Python 3.11 onwards (see python_requires in setup.py), which is what
+# the message below states. This runtime check is intentionally more lenient, as running from sources
+# on older versions has not been dropped yet.
 if sys.version_info[:2] < (3, 6):
     raise RuntimeError(
-        "The PyDev.Debugger requires Python 3.6 onwards to be run. If you need to use an older Python version, use an older version of the debugger."
+        "The PyDev.Debugger requires Python 3.11 onwards to be run. If you need to use an older Python version, use an older version of the debugger."
     )
 import os
 

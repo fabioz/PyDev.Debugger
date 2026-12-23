@@ -6,7 +6,7 @@
 
 before-build = """
 pydevd_attach_to_process/linux_and_mac/compile_linux.sh
-pip install cython
+pip install cython==3.3.2
 pip install setuptools
 python build_tools/build.py
 """

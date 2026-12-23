@@ -20,6 +20,23 @@ IS_PY311_ONWARDS = sys.version_info[:2] >= (3, 11)
 IS_PY312_ONWARDS = sys.version_info[:2] >= (3, 12)
 
 
+def keep_cython_c_output_reproducible():
+    """Keep generated .c files identical on CPython 3.11 through 3.15.
+
+    Cython 3.3 adds a zstd string-compression branch when ``compression.zstd``
+    is importable, which is true on CPython 3.14+. The committed sources and the
+    Windows/macOS release ``check_no_git_modifications.py`` step expect the zlib
+    form produced on CPython 3.11-3.13.
+    """
+    sys.modules["compression.zstd"] = None
+    code_mod = sys.modules.get("Cython.Compiler.Code")
+    if code_mod is not None and hasattr(code_mod, "compression_algorithms"):
+        code_mod.compression_algorithms = [
+            (algo_number, algo_name, None if algo_name == "zstd" else compress)
+            for algo_number, algo_name, compress in code_mod.compression_algorithms
+        ]
+
+
 def process_args():
     extension_folder = None
     target_pydevd_name = None
@@ -133,7 +150,11 @@ def build_extension(dir_name, extension_name, target_pydevd_name, force_cython, 
                     os.remove(c_file)
                 except:
                     pass
+            keep_cython_c_output_reproducible()
             from Cython.Build import cythonize  # @UnusedImport
+            # Cython.Compiler.Code may already have imported zstd; disable it
+            # again after the import so 3.14+ output matches the committed .c.
+            keep_cython_c_output_reproducible()
             # Generate the .c files in cythonize (will not compile at this point).
 
             target = "%s/%s.pyx" % (
