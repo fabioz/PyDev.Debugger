@@ -50,7 +50,9 @@ jobs:
           name: wheels-${{ matrix.arch }}
           path: ./wheelhouse/*.whl
           
+      # Uploads only run for release tags: pushing to release-pydev-debugger-test is a dry run.
       - name: Upload to PyPI .whl
+        if: ${{ startsWith(github.ref, 'refs/tags/pydev_debugger_') }}
         run: |
             pip install twine
             twine upload wheelhouse/*.whl

@@ -30,7 +30,7 @@ jobs:
       - name: Install common Python deps
         run: |
           pip install --upgrade pip
-          pip install wheel "cython>3" setuptools psutil twine --no-warn-script-location
+          pip install wheel "cython==3.3.2" setuptools psutil twine --no-warn-script-location
           
       - name: Build cython
         env:
@@ -52,14 +52,16 @@ jobs:
           name: dist-${{ matrix.os }}-${{ matrix.python-version }}
           path: dist/*
           
+      # Uploads only run for release tags: pushing to release-pydev-debugger-test is a dry run.
       - name: Upload to PyPI .whl
+        if: ${{ startsWith(github.ref, 'refs/tags/pydev_debugger_') }}
         run: twine upload dist/*.whl
         env:
           TWINE_USERNAME: __token__
           TWINE_PASSWORD: ${{ secrets.TWINE_KEY }}
           
       - name: Upload to PyPI .tar.gz
-        if: ${{ (matrix.os == 'windows-latest') && (matrix.python-version == '3.11') }}
+        if: ${{ startsWith(github.ref, 'refs/tags/pydev_debugger_') && (matrix.os == 'windows-latest') && (matrix.python-version == '3.11') }}
         run: twine upload dist/*.tar.gz
         env:
           TWINE_USERNAME: __token__

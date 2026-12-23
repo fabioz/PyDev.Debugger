@@ -16,13 +16,11 @@ import sys
 miniconda_envs = os.getenv("MINICONDA_ENVS", r"D:\bin\miniconda\envs")
 
 python_installations = [
-    r"%s\py38_64\python.exe" % miniconda_envs,
-    r"%s\py39_64\python.exe" % miniconda_envs,
-    r"%s\py310_64\python.exe" % miniconda_envs,
     r"%s\py311_64\python.exe" % miniconda_envs,
     r"%s\py312_64\python.exe" % miniconda_envs,
     r"%s\py313_64\python.exe" % miniconda_envs,
     r"%s\py314_64\python.exe" % miniconda_envs,
+    r"%s\py315_64\python.exe" % miniconda_envs,
     # See: build_tools\pydevd_release_process.txt when adding a new one
 ]
 
