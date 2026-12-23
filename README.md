@@ -62,7 +62,9 @@ For instructions on how to `Remote Debug` with `PyDev`, see: https://www.pydev.o
 
 For instructions on how to `Remote Debug` with `PyDev for VSCode`, see: https://marketplace.visualstudio.com/items?itemName=fabioz.vscode-pydev-python-debugger
 
-`pydevd` is compatible with Python 3.11 onwards and is tested both with CPython as well as PyPy.
+`pydevd` is compatible with Python 3.11 onwards and is tested with CPython.
+
+PyPy 3.10 should keep using `pydevd 3.5.0`.
 
 For `Python 3.8 to 3.10` please keep using `pydevd 3.5.0`.
 

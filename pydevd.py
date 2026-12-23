@@ -6,7 +6,7 @@ This module starts the debugger.
 
 import sys  # @NoMove
 
-if sys.version_info[:2] < (3, 11):
+if sys.version_info[:2] < (3, 6):
     raise RuntimeError(
         "The PyDev.Debugger requires Python 3.11 onwards to be run. If you need to use an older Python version, use an older version of the debugger."
     )

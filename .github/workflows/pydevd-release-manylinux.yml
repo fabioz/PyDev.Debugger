@@ -41,7 +41,7 @@ jobs:
           # cibuildwheel 4.x no longer builds CPython < 3.9, and PyPy is not in
           # the default enable set. Skip remaining CPython < 3.11 builds and
           # unpublished free-threaded 3.14/3.15 wheels.
-          CIBW_SKIP: cp39-* cp310-* cp3??t-*
+          CIBW_SKIP: cp38-* cp39-* cp310-* cp3??t-*
           CIBW_BUILD_VERBOSITY: 1
           CIBW_ARCHS: ${{ matrix.arch }}
 
